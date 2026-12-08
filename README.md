@@ -1,0 +1,120 @@
+# rex-agents
+
+Native session registry, quick-resume picker, and background pane manager for AI coding agents running in [Rex](https://www.superlogical.com/rex).
+
+- **Resume closed agent sessions** (`Claude Code` and `Antigravity / agy`) via Rex's native `rex.ui.pick` palette — always reopening in the session's original Rex session (recreating it if deleted) and jumping straight there without Remote Control.
+- **Send any pane to the background** (`session.detach_block`) so it disappears from your sidebar while its process keeps running untouched, then **reattach live** into its own tab with zero restart and full scrollback intact.
+- **Archive & clean up** old closed sessions or lingering background panes via native multi-select pickers.
+- **Zero dependencies:** pure Python 3 standard library + Rex Lua + SQLite.
+
+## Requirements
+
+- **macOS** (`launchd` background watcher)
+- **Rex for Mac** with **Rex Server 1.0+ (control API revision 17+)** — required for `rex.ui.pick` and `session.detach_block`.
+  *(If you see an older API revision in `rex whoami --json`, update Rex Server under **Rex > Settings > Server > Rex Server**.)*
+- Python 3 (built into macOS)
+
+## Install
+
+```sh
+git clone https://github.com/jakecadams/rex-agents.git
+cd rex-agents
+./install.sh
+```
+
+`install.sh`:
+1. Symlinks `bin/rex-agents` → `~/.local/bin/rex-agents` and `lua/rex_agents.lua` → `~/.config/rex/rex_agents.lua`.
+2. Runs interactive `rex-agents setup`:
+   - Checks your Rex Server API revision.
+   - Detects installed harnesses (`Claude Code`, `Antigravity`).
+   - Prompts you for any default resume flags per agent (press Enter for none).
+   - Idempotently registers `SessionStart` / `Stop` hooks (`~/.claude/settings.json` and/or `~/.gemini/config/hooks.json`).
+   - Asks before appending a marked `require("rex_agents").setup(…)` block to `~/.config/rex/init.lua` and reloads Rex config.
+   - Installs and starts the `local.rex-agents` LaunchAgent watcher.
+
+To upgrade later:
+
+```sh
+cd rex-agents && git pull && rex config reload && rex-agents install-daemon
+```
+
+## Shortcuts & Actions
+
+| Shortcut | Action | What it does |
+| --- | --- | --- |
+| `⌥⌘R` | `Agents: Resume or Reattach…` | Unified native picker: live background panes at top (`bg` / `bg · working` / `bg · done`), closed agent sessions below. Reattaches live blocks or resumes closed sessions in their original Rex session. |
+| `⌥⌘B` | `Pane: Send to Background (Keep Running)` | Detaches the focused pane (and hides its tab if it was the only pane) while keeping its process running. |
+| `⇧⌥⌘R` | `Agents: Archive Closed Sessions…` | Multi-select picker (`⌘Return`) to hide old closed sessions from `⌥⌘R`. |
+| `⇧⌘P` | `Agents: Unarchive Sessions…` | Multi-select picker to restore archived sessions. |
+| `⇧⌘P` | `Pane: Kill Background Panes…` | Multi-select picker to terminate detached background panes without reattaching them. |
+
+## Configuration (`~/.config/rex/init.lua`)
+
+Everything lives in one place inside `~/.config/rex/init.lua`:
+
+```lua
+require("rex_agents").setup({
+  -- Remap any shortcut, or set to false to disable its binding:
+  keys = {
+    resume          = "alt+cmd+r",
+    archive         = "shift+alt+cmd+r",
+    background      = "alt+cmd+b",
+    unarchive       = false,
+    kill_background = false,
+  },
+
+  -- Recreate the original Rex session if it was destroyed (default: true)
+  recreate_session = true,
+
+  -- Per-agent resume defaults (default flags are empty `{}`):
+  agents = {
+    claude = {
+      flags = { "--dangerously-skip-permissions", "--remote-control" },
+    },
+    antigravity = {
+      bin   = "agy",
+      flags = { "--dangerously-skip-permissions" },
+    },
+
+    -- Full custom command escape hatch (wrappers, sandboxes, mise, env vars):
+    -- claude = {
+    --   command = function(row)
+    --     return { "claude", "--resume", row.id, "--model", "opus" }
+    --   end,
+    --   -- Set shell = false to execute directly instead of via `$SHELL -ilc "exec ..."`
+    --   shell = true,
+    -- },
+  },
+})
+```
+
+After editing `init.lua`, run:
+
+```sh
+rex config check && rex config reload
+```
+
+## CLI Commands
+
+```sh
+rex-agents doctor              # Verify Rex Server API, config, hooks, watcher, and DB
+rex-agents list [query]        # List tracked sessions (--all includes archived & empty)
+rex-agents resume [query]      # Resume/reattach best match (delegates to init.lua config)
+rex-agents archive <id...>     # Hide sessions from picker
+rex-agents unarchive <id...>   # Restore archived sessions
+rex-agents delete <id...>      # Permanently remove rows from SQLite
+rex-agents reconcile           # Force a live sync with Rex right now
+```
+
+State is stored under `$XDG_STATE_HOME/rex-agents/` (default `~/.local/state/rex-agents/agents.db` and `watch.log`).
+
+## Uninstall
+
+```sh
+./uninstall.sh            # Stops watcher, removes hooks, symlinks, and marked init.lua block (keeps DB)
+./uninstall.sh --purge    # Also deletes ~/.local/state/rex-agents/
+```
+
+## Adding Another Harness
+
+Harness support in `bin/rex-agents` is structured around a `HARNESSES` registry (`ClaudeHarness`, `AntigravityHarness`). Implementing a new adapter (`detect`, `parse_record`, `parse_turn`, `parse_transcript_entry`, `detect_live_session`, `install_hooks`, `uninstall_hooks`) automatically integrates it with `setup`, `doctor`, `watch`, `reconcile`, and `picker`.

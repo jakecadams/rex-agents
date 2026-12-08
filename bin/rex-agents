@@ -1,0 +1,1439 @@
+#!/usr/bin/env python3
+"""Registry and background pane manager for AI coding agents running in Rex.
+
+Commands:
+  record <harness>   SessionStart hook. Reads JSON on stdin and records the session.
+  turn <harness>     Stop hook. Saves the last user and assistant message from the transcript.
+  watch              Follows `rex events --all` for renames, closes, status, and process changes.
+  reconcile          Syncs SQLite rows with live Rex windows, detached blocks, and running agents.
+  list [query]       Lists recorded sessions (`--all` includes archived and empty sessions).
+  picker             Prints JSON items for rex_agents.lua (`--closed`, `--detached`, `--archived`).
+  archive <id...>    Hides sessions from the resume picker (reversible via `unarchive`).
+  unarchive <id...>  Restores archived sessions to the resume picker.
+  delete <id...>     Permanently deletes sessions from the SQLite registry.
+  resume [query]     Resumes or reattaches the best matching session via `rex do resume_agent`.
+  setup              Interactive setup wizard (hooks, init.lua snippet, LaunchAgent).
+  doctor             Verifies Rex Server API version, config, hooks, watcher, and database.
+  install-daemon     Writes and loads the macOS LaunchAgent for `watch`.
+  uninstall          Removes LaunchAgent, hooks, marked init.lua block, and symlinks (`--purge` deletes DB).
+
+Store: $XDG_STATE_HOME/rex-agents/agents.db (default ~/.local/state/rex-agents/agents.db).
+"""
+import argparse
+import fcntl
+import json
+import os
+import plistlib
+import re
+import shlex
+import shutil
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+
+XDG_STATE_HOME = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+XDG_CONFIG_HOME = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+
+STATE_DIR = os.path.join(XDG_STATE_HOME, "rex-agents")
+DB_PATH = os.path.join(STATE_DIR, "agents.db")
+LOCK_PATH = os.path.join(STATE_DIR, "watch.lock")
+LOG_PATH = os.path.join(STATE_DIR, "watch.log")
+
+REX_CONFIG_DIR = os.path.join(XDG_CONFIG_HOME, "rex")
+REX_INIT_LUA = os.path.join(REX_CONFIG_DIR, "init.lua")
+REX_MODULE_LUA = os.path.join(REX_CONFIG_DIR, "rex_agents.lua")
+LOCAL_BIN = os.path.expanduser("~/.local/bin/rex-agents")
+
+DAEMON_LABEL = "local.rex-agents"
+PLIST_PATH = os.path.expanduser(f"~/Library/LaunchAgents/{DAEMON_LABEL}.plist")
+
+REX_APP_CLI = os.path.expanduser(
+    "~/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex"
+)
+MIN_API_REVISION = 17
+
+INIT_START_MARKER = "-- rex-agents:start"
+INIT_END_MARKER = "-- rex-agents:end"
+
+SHELLS = {"zsh", "bash", "fish", "sh", "dash", "ksh", "nu", "tcsh", "csh"}
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS agents (
+  agent_session_id TEXT PRIMARY KEY,
+  harness TEXT NOT NULL,
+  agent_id TEXT,
+  agent_type TEXT,
+  rex_session_id TEXT NOT NULL,
+  rex_session_label TEXT,
+  window_id TEXT NOT NULL,
+  window_label TEXT,
+  block_id TEXT NOT NULL,
+  cwd TEXT,
+  source TEXT,
+  started_at REAL NOT NULL,
+  updated_at REAL NOT NULL,
+  closed_at REAL,
+  last_user_message TEXT,
+  last_assistant_message TEXT,
+  status TEXT,
+  status_kind TEXT,
+  status_msg TEXT,
+  status_at REAL,
+  block_label TEXT,
+  archived_at REAL
+);
+CREATE INDEX IF NOT EXISTS agents_window ON agents (window_id);
+CREATE INDEX IF NOT EXISTS agents_block ON agents (block_id);
+"""
+
+MIGRATION_COLUMNS = {
+    "last_user_message": "TEXT",
+    "last_assistant_message": "TEXT",
+    "status": "TEXT",
+    "status_kind": "TEXT",
+    "status_msg": "TEXT",
+    "status_at": "REAL",
+    "block_label": "TEXT",
+    "archived_at": "REAL",
+}
+
+
+# ---------------------------------------------------------------------------
+# Process & Rex CLI helpers
+# ---------------------------------------------------------------------------
+
+
+def find_rex():
+    return shutil.which("rex") or (REX_APP_CLI if os.path.isfile(REX_APP_CLI) else "rex")
+
+
+def find_lsof():
+    return shutil.which("lsof") or ("/usr/sbin/lsof" if os.path.isfile("/usr/sbin/lsof") else "lsof")
+
+
+def rex_run(*args, timeout=5, check=True):
+    return subprocess.run([find_rex(), *args], capture_output=True, text=True, timeout=timeout, check=check)
+
+
+def rex_json(*args, flag="--json", timeout=5):
+    full = [*args, flag] if flag else list(args)
+    out = rex_run(*full, timeout=timeout, check=True)
+    return json.loads(out.stdout)
+
+
+def log(message):
+    print(time.strftime("%Y-%m-%d %H:%M:%S"), message, flush=True)
+
+
+# ---------------------------------------------------------------------------
+# Harness adapters (extensible registry)
+# ---------------------------------------------------------------------------
+
+
+def _claude_text(content):
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(part.get("text", "") for part in content if isinstance(part, dict) and part.get("type") == "text")
+    return ""
+
+
+class ClaudeHarness:
+    name = "claude"
+    display_name = "Claude Code"
+    default_bin = "claude"
+    resume_flag = "--resume"
+    apps = ("claude-code",)
+    settings_path = os.path.expanduser("~/.claude/settings.json")
+
+    @classmethod
+    def detect(cls):
+        return bool(shutil.which("claude") or os.path.isdir(os.path.expanduser("~/.claude")))
+
+    @classmethod
+    def parse_record(cls, payload):
+        return {
+            "session_id": payload.get("session_id"),
+            "cwd": payload.get("cwd"),
+            "agent_id": payload.get("agent_id"),
+            "agent_type": payload.get("agent_type"),
+            "source": payload.get("source"),
+        }
+
+    @classmethod
+    def parse_turn(cls, payload):
+        return payload.get("session_id"), payload.get("transcript_path")
+
+    @classmethod
+    def parse_transcript_entry(cls, entry):
+        role = entry.get("type")
+        text = _claude_text(entry.get("message", {}).get("content", ""))
+        injected = text.lstrip().startswith(("<task-notification", "<system-reminder", "<command-"))
+        if role == "user" and not entry.get("isMeta") and not injected and text.strip():
+            return "user", text
+        if role == "assistant" and text.strip():
+            return "assistant", text
+        return None, None
+
+    @classmethod
+    def detect_live_session(cls, fg):
+        pid = fg.get("pid")
+        argv0 = os.path.basename((fg.get("argv0") or "").lstrip("-"))
+        invoked = fg.get("invoked_path") or ""
+        if not pid or ("claude" not in argv0 and "claude" not in invoked):
+            return None
+        path = os.path.expanduser(f"~/.claude/sessions/{pid}.json")
+        if not os.path.exists(path):
+            return ""  # Running claude still starting up
+        try:
+            data, _ = json.JSONDecoder().raw_decode(open(path).read().lstrip())
+            return data.get("sessionId") or ""
+        except (OSError, ValueError):
+            return ""
+
+    @classmethod
+    def _is_our_hook(cls, group):
+        hooks = group.get("hooks") if isinstance(group, dict) else None
+        if not isinstance(hooks, list):
+            return False
+        for h in hooks:
+            cmd = h.get("command", "") if isinstance(h, dict) else ""
+            if "rex-agents record claude" in cmd or "rex-agents turn claude" in cmd:
+                return True
+        return False
+
+    @classmethod
+    def hooks_installed(cls):
+        if not os.path.isfile(cls.settings_path):
+            return False
+        try:
+            data = json.load(open(cls.settings_path))
+        except (OSError, ValueError):
+            return False
+        hooks = data.get("hooks") or {}
+        has_start = any(cls._is_our_hook(g) for g in hooks.get("SessionStart", []))
+        has_stop = any(cls._is_our_hook(g) for g in hooks.get("Stop", []))
+        return has_start and has_stop
+
+    @classmethod
+    def install_hooks(cls, cli_path):
+        os.makedirs(os.path.dirname(cls.settings_path), exist_ok=True)
+        data = {}
+        if os.path.isfile(cls.settings_path):
+            with open(cls.settings_path) as f:
+                data = json.load(f)
+
+        hooks = data.setdefault("hooks", {})
+        for event, subcmd in (("SessionStart", "record claude"), ("Stop", "turn claude")):
+            entries = [g for g in hooks.get(event, []) if not cls._is_our_hook(g)]
+            entries.append({"hooks": [{"type": "command", "command": f"{shlex.quote(cli_path)} {subcmd}", "timeout": 10}]})
+            hooks[event] = entries
+
+        with open(cls.settings_path, "w") as f:
+            json.dump(data, f, indent=2)
+            f.write("\n")
+
+    @classmethod
+    def uninstall_hooks(cls):
+        if not os.path.isfile(cls.settings_path):
+            return False
+        with open(cls.settings_path) as f:
+            data = json.load(f)
+        hooks = data.get("hooks")
+        if not isinstance(hooks, dict):
+            return False
+        changed = False
+        for event in ("SessionStart", "Stop"):
+            before = hooks.get(event, [])
+            after = [g for g in before if not cls._is_our_hook(g)]
+            if len(after) != len(before):
+                hooks[event] = after
+                changed = True
+        if changed:
+            with open(cls.settings_path, "w") as f:
+                json.dump(data, f, indent=2)
+                f.write("\n")
+        return changed
+
+
+class AntigravityHarness:
+    name = "antigravity"
+    display_name = "Antigravity (agy)"
+    default_bin = "agy"
+    resume_flag = "--conversation"
+    apps = ("antigravity", "agy")
+    hooks_path = os.path.expanduser("~/.gemini/config/hooks.json")
+    hook_key = "rex-agents"
+
+    @classmethod
+    def detect(cls):
+        return bool(shutil.which("agy") or os.path.isdir(os.path.expanduser("~/.gemini/antigravity-cli")))
+
+    @classmethod
+    def parse_record(cls, payload):
+        # Antigravity expects JSON on stdout for all command hooks.
+        print("{}")
+        return {
+            "session_id": payload.get("conversationId"),
+            "cwd": payload.get("cwd") or (payload.get("workspacePaths") or [None])[0],
+            "agent_id": payload.get("agent_id"),
+            "agent_type": payload.get("agent_type"),
+            "source": payload.get("source"),
+        }
+
+    @classmethod
+    def parse_turn(cls, payload):
+        print("{}")
+        return payload.get("conversationId"), payload.get("transcriptPath")
+
+    @classmethod
+    def parse_transcript_entry(cls, entry):
+        text = entry.get("content") or ""
+        if entry.get("type") == "USER_INPUT" and "<USER_REQUEST>" in text:
+            return "user", text.split("<USER_REQUEST>", 1)[1].split("</USER_REQUEST>", 1)[0].strip()
+        if entry.get("type") == "PLANNER_RESPONSE" and text.strip():
+            return "assistant", text
+        return None, None
+
+    @classmethod
+    def detect_live_session(cls, fg):
+        pid = fg.get("pid")
+        name = (fg.get("name") or "").lstrip("-")
+        argv0 = os.path.basename((fg.get("argv0") or "").lstrip("-"))
+        if not pid or ("antigravity" not in name and "antigravity" not in argv0):
+            return None
+        try:
+            out = subprocess.run([find_lsof(), "-p", str(pid)], capture_output=True, text=True, timeout=5).stdout
+        except subprocess.SubprocessError:
+            return ""
+        for line in out.splitlines():
+            if "/presence/" in line and line.endswith(".lock"):
+                return os.path.basename(line.split()[-1])[:-5]
+        return ""
+
+    @classmethod
+    def hooks_installed(cls):
+        if not os.path.isfile(cls.hooks_path):
+            return False
+        try:
+            data = json.load(open(cls.hooks_path))
+        except (OSError, ValueError):
+            return False
+        return cls.hook_key in data
+
+    @classmethod
+    def install_hooks(cls, cli_path):
+        os.makedirs(os.path.dirname(cls.hooks_path), exist_ok=True)
+        data = {}
+        if os.path.isfile(cls.hooks_path):
+            with open(cls.hooks_path) as f:
+                data = json.load(f)
+
+        data[cls.hook_key] = {
+            "SessionStart": [{"type": "command", "command": f"{shlex.quote(cli_path)} record antigravity", "timeout": 10}],
+            "Stop": [{"type": "command", "command": f"{shlex.quote(cli_path)} turn antigravity", "timeout": 10}],
+        }
+
+        with open(cls.hooks_path, "w") as f:
+            json.dump(data, f, indent=2)
+            f.write("\n")
+
+    @classmethod
+    def uninstall_hooks(cls):
+        if not os.path.isfile(cls.hooks_path):
+            return False
+        with open(cls.hooks_path) as f:
+            data = json.load(f)
+        if cls.hook_key not in data:
+            return False
+        del data[cls.hook_key]
+        with open(cls.hooks_path, "w") as f:
+            json.dump(data, f, indent=2)
+            f.write("\n")
+        return True
+
+
+HARNESSES = {
+    "claude": ClaudeHarness,
+    "antigravity": AntigravityHarness,
+}
+
+APP_TO_HARNESS = {app: h.name for h in HARNESSES.values() for app in h.apps}
+
+
+# ---------------------------------------------------------------------------
+# SQLite storage
+# ---------------------------------------------------------------------------
+
+
+def connect():
+    os.makedirs(STATE_DIR, exist_ok=True)
+    db = sqlite3.connect(DB_PATH, timeout=5)
+    db.execute("PRAGMA journal_mode=WAL")
+    db.executescript(SCHEMA)
+    existing = {row[1] for row in db.execute("PRAGMA table_info(agents)")}
+
+    for column, kind in MIGRATION_COLUMNS.items():
+        if column not in existing:
+            db.execute(f"ALTER TABLE agents ADD COLUMN {column} {kind}")
+
+    return db
+
+
+# ---------------------------------------------------------------------------
+# Hook commands: record & turn
+# ---------------------------------------------------------------------------
+
+
+def cmd_record(harness_name):
+    harness = HARNESSES.get(harness_name)
+    if not harness:
+        return
+
+    payload = json.load(sys.stdin)
+    data = harness.parse_record(payload)
+    block = os.environ.get("REX_BLOCK")
+
+    if not (block and data.get("session_id")):
+        return
+
+    inspected = rex_json("block", "inspect", "-s", block, block)
+    rex_session = inspected["session_id"]
+    block_info = inspected["block"]
+    window_id = block_info["window_id"]
+    session = rex_json("session", "inspect", rex_session)
+    window_label = next((w["label"] for w in session["windows"] if w["window_id"] == window_id), None)
+
+    row = {
+        "agent_session_id": data["session_id"],
+        "harness": harness.name,
+        "agent_id": data.get("agent_id"),
+        "agent_type": data.get("agent_type"),
+        "rex_session_id": rex_session,
+        "rex_session_label": session.get("label"),
+        "window_id": window_id,
+        "window_label": window_label,
+        "block_id": block,
+        "block_label": block_info.get("label"),
+        "cwd": data.get("cwd"),
+        "source": data.get("source"),
+        "now": time.time(),
+    }
+
+    sql = """
+      INSERT INTO agents (agent_session_id, harness, agent_id, agent_type, rex_session_id, rex_session_label,
+                          window_id, window_label, block_id, block_label, cwd, source, started_at, updated_at)
+      VALUES (:agent_session_id, :harness, :agent_id, :agent_type, :rex_session_id, :rex_session_label,
+              :window_id, :window_label, :block_id, :block_label, :cwd, :source, :now, :now)
+      ON CONFLICT (agent_session_id) DO UPDATE SET
+        agent_id = excluded.agent_id, agent_type = excluded.agent_type,
+        rex_session_id = excluded.rex_session_id, rex_session_label = excluded.rex_session_label,
+        window_id = excluded.window_id, window_label = excluded.window_label, block_id = excluded.block_id,
+        block_label = excluded.block_label, cwd = excluded.cwd, source = excluded.source,
+        updated_at = excluded.updated_at, closed_at = NULL, archived_at = NULL
+    """
+
+    with connect() as db:
+        db.execute(sql, row)
+
+
+def _tail_lines(path, size=512_000):
+    with open(path, "rb") as f:
+        f.seek(0, os.SEEK_END)
+        end = f.tell()
+        f.seek(max(0, end - size))
+        data = f.read().decode("utf-8", "replace")
+    lines = data.splitlines()
+    return lines[1:] if end > size else lines
+
+
+def _scan_tail(harness, path, size):
+    user = assistant = None
+    for line in reversed(_tail_lines(path, size)):
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+
+        kind, text = harness.parse_transcript_entry(entry)
+        if kind == "user" and not user:
+            user = text
+        elif kind == "assistant" and not assistant:
+            assistant = text
+
+        if user and assistant:
+            break
+
+    return (user or "")[:500] or None, (assistant or "")[:500] or None
+
+
+def last_messages(harness, path):
+    for size in (512_000, 4_000_000, 32_000_000):
+        user, assistant = _scan_tail(harness, path, size)
+        if user or os.path.getsize(path) <= size:
+            break
+    return user, assistant
+
+
+def cmd_turn(harness_name):
+    harness = HARNESSES.get(harness_name)
+    if not harness:
+        return
+
+    payload = json.load(sys.stdin)
+    session_id, path = harness.parse_turn(payload)
+    if not (session_id and path and os.path.isfile(path)):
+        return
+
+    user, assistant = last_messages(harness, path)
+    sql = """UPDATE agents SET last_user_message = COALESCE(?, last_user_message),
+             last_assistant_message = COALESCE(?, last_assistant_message), updated_at = ?
+             WHERE agent_session_id = ?"""
+
+    with connect() as db:
+        db.execute(sql, (user, assistant, time.time(), session_id))
+
+
+# ---------------------------------------------------------------------------
+# Reconcile & event watcher
+# ---------------------------------------------------------------------------
+
+
+def _block_labels(node):
+    found = {}
+    if isinstance(node, dict):
+        if isinstance(node.get("block_id"), str):
+            found[node["block_id"]] = node.get("label")
+        for value in node.values():
+            for block_id, label in _block_labels(value).items():
+                found[block_id] = label or found.get(block_id)
+    elif isinstance(node, list):
+        for value in node:
+            for block_id, label in _block_labels(value).items():
+                found[block_id] = label or found.get(block_id)
+    return found
+
+
+STATUS_SQL = """
+  UPDATE agents SET status = ?, status_kind = ?, status_msg = ?, status_at = ?
+  WHERE agent_session_id = (
+    SELECT agent_session_id FROM agents WHERE block_id = ? AND harness = ? AND closed_at IS NULL
+    ORDER BY updated_at DESC LIMIT 1)
+"""
+
+
+def _save_status(db, block_id, record):
+    harness = APP_TO_HARNESS.get(record.get("effective_app") or record.get("app"))
+    if harness and not record.get("id"):
+        db.execute(STATUS_SQL, (record.get("state"), record.get("kind"), record.get("msg"), time.time(), block_id, harness))
+
+
+def running_agent_in_block(session_id, block_id):
+    """Inspect a live block's foreground process.
+
+    Returns (state, agent_session_id):
+      - ("agent", sid) when a known harness conversation is live
+      - ("shell", None) when sitting at a bare shell prompt
+      - ("other", None) when running another command or an agent still starting up
+    """
+    try:
+        proc = rex_json("block", "call", "-s", session_id, "-b", block_id, "process", "{}", flag=None)
+    except (subprocess.SubprocessError, ValueError):
+        return "other", None
+
+    fg = proc.get("foreground") or {}
+    name = (fg.get("name") or "").lstrip("-")
+    argv0 = os.path.basename((fg.get("argv0") or "").lstrip("-"))
+
+    if name in SHELLS or argv0 in SHELLS:
+        return "shell", None
+
+    for harness in HARNESSES.values():
+        detected = harness.detect_live_session(fg)
+        if detected is not None:
+            return ("agent", detected) if detected else ("other", None)
+
+    return "other", None
+
+
+def reconcile(seed_status=False):
+    live = {}
+    detached = {}
+
+    for s in rex_json("session", "ls").get("sessions", []):
+        sid = s["session_id"]
+        view = rex_json("session", "inspect", sid)
+        slabel = view.get("label")
+
+        for w in view.get("windows", []):
+            for b, label in _block_labels(w).items():
+                live[b] = (sid, slabel, w["window_id"], w.get("label"), label)
+
+        try:
+            blocks = rex_json("block", "ls", "-s", sid).get("blocks", [])
+        except (subprocess.SubprocessError, ValueError):
+            blocks = []
+
+        for b in blocks:
+            if b.get("placement") == "detached":
+                detached[b["block_id"]] = (sid, slabel, b.get("label"))
+
+    block_state = {}
+    live_agent_blocks = {}
+
+    for block_id, meta in live.items():
+        state, agent_sid = running_agent_in_block(meta[0], block_id)
+        block_state[block_id] = (state, agent_sid)
+        if state == "agent" and agent_sid:
+            live_agent_blocks[agent_sid] = (block_id, meta, False)
+
+    for block_id, meta in detached.items():
+        state, agent_sid = running_agent_in_block(meta[0], block_id)
+        block_state[block_id] = (state, agent_sid)
+        if state == "agent" and agent_sid:
+            live_agent_blocks[agent_sid] = (block_id, meta, True)
+
+    now = time.time()
+
+    with connect() as db:
+        for agent_sid, (block_id, meta, is_detached) in live_agent_blocks.items():
+            if is_detached:
+                session_id, session_label, block_label = meta
+                db.execute(
+                    """UPDATE agents SET rex_session_id = ?, rex_session_label = ?, block_id = ?, block_label = ?,
+                       closed_at = NULL, archived_at = NULL WHERE agent_session_id = ?""",
+                    (session_id, session_label, block_id, block_label, agent_sid),
+                )
+            else:
+                session_id, session_label, window_id, window_label, block_label = meta
+                db.execute(
+                    """UPDATE agents SET rex_session_id = ?, rex_session_label = ?, window_id = ?, window_label = ?,
+                       block_id = ?, block_label = ?, closed_at = NULL, archived_at = NULL
+                       WHERE agent_session_id = ?""",
+                    (session_id, session_label, window_id, window_label, block_id, block_label, agent_sid),
+                )
+
+        for row in db.execute("SELECT agent_session_id, block_id FROM agents WHERE closed_at IS NULL").fetchall():
+            agent_sid, block_id = row[0], row[1]
+            meta = live.get(block_id)
+            dmeta = detached.get(block_id)
+
+            if not meta and not dmeta:
+                db.execute("UPDATE agents SET closed_at = ? WHERE agent_session_id = ?", (now, agent_sid))
+                continue
+
+            state, running_sid = block_state.get(block_id, ("other", None))
+            if state == "shell" or (state == "agent" and running_sid != agent_sid):
+                db.execute("UPDATE agents SET closed_at = ? WHERE agent_session_id = ?", (now, agent_sid))
+                continue
+
+            if meta:
+                session_id, session_label, window_id, window_label, block_label = meta
+                db.execute(
+                    """UPDATE agents SET rex_session_id = ?, rex_session_label = ?, window_id = ?, window_label = ?, block_label = ?
+                       WHERE agent_session_id = ?""",
+                    (session_id, session_label, window_id, window_label, block_label, agent_sid),
+                )
+            else:
+                session_id, session_label, block_label = dmeta
+                db.execute(
+                    "UPDATE agents SET rex_session_id = ?, rex_session_label = ?, block_label = ? WHERE agent_session_id = ?",
+                    (session_id, session_label, block_label, agent_sid),
+                )
+
+        if seed_status:
+            all_blocks = {b: m[0] for b, m in live.items()}
+            all_blocks.update({b: m[0] for b, m in detached.items()})
+            for block_id, session_id in all_blocks.items():
+                try:
+                    result = rex_json("block", "call", "-s", session_id, "-b", block_id, "program_status", flag=None)
+                except (subprocess.SubprocessError, ValueError):
+                    continue
+                for record in result.get("records", []):
+                    _save_status(db, block_id, record)
+
+
+def cmd_watch():
+    os.makedirs(STATE_DIR, exist_ok=True)
+    lock = open(LOCK_PATH, "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        log("another watcher holds the lock; exiting")
+        return
+
+    wake = threading.Event()
+
+    def reconciler():
+        while True:
+            wake.wait()
+            time.sleep(2)
+            wake.clear()
+            try:
+                reconcile(False)
+            except Exception as error:
+                log(f"reconcile failed: {error}")
+
+    threading.Thread(target=reconciler, daemon=True).start()
+
+    while True:
+        proc = subprocess.Popen(
+            [find_rex(), "--autostart=false", "events", "--all", "--json"],
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+
+        try:
+            reconcile(True)
+            log("watching")
+        except Exception as error:
+            log(f"initial reconcile failed: {error}")
+
+        for line in proc.stdout:
+            try:
+                top = json.loads(line)
+            except ValueError:
+                continue
+
+            top_type, top_payload = top.get("type"), top.get("payload") or {}
+
+            if top_type == "session_destroyed":
+                session_id = top_payload.get("session_id")
+                if session_id:
+                    with connect() as db:
+                        db.execute(
+                            "UPDATE agents SET closed_at = ? WHERE rex_session_id = ? AND closed_at IS NULL",
+                            (time.time(), session_id),
+                        )
+                continue
+
+            event = top_payload.get("event") if isinstance(top_payload, dict) else None
+            if not isinstance(event, dict):
+                continue
+
+            kind, data = event.get("type"), event.get("payload") or {}
+
+            if kind == "window_label_changed":
+                sql, args = "UPDATE agents SET window_label = ? WHERE window_id = ?", (data["label"], data["window_id"])
+            elif kind == "session_label_changed":
+                session_id = top_payload.get("session_id")
+                if not session_id:
+                    continue
+                sql, args = "UPDATE agents SET rex_session_label = ? WHERE rex_session_id = ?", (data.get("label"), session_id)
+            elif kind == "window_closed":
+                # Detaching or moving the last block in a window also closes the window; block_closed handles true closes.
+                wake.set()
+                continue
+            elif kind == "block_closed":
+                sql, args = "UPDATE agents SET closed_at = ? WHERE block_id = ? AND closed_at IS NULL", (time.time(), data["block_id"])
+            elif kind == "block_event" and data.get("name") == "program_status_changed":
+                with connect() as db:
+                    _save_status(db, data["block_id"], data["payload"]["record"])
+                continue
+            elif kind == "block_event" and data.get("name") == "foreground_changed":
+                wake.set()
+                continue
+            else:
+                if kind == "session_view_changed":
+                    wake.set()
+                continue
+
+            with connect() as db:
+                db.execute(sql, args)
+
+        proc.wait()
+        log("rex events ended; retrying in 5s")
+        time.sleep(5)
+
+
+# ---------------------------------------------------------------------------
+# Queries, labeling & picker JSON
+# ---------------------------------------------------------------------------
+
+
+def query_rows(query=None, show_all=False, closed_only=False, archived_only=False):
+    where, args = [], []
+
+    if query:
+        where.append("(window_label LIKE ? OR block_label LIKE ? OR agent_session_id LIKE ? OR cwd LIKE ? OR last_user_message LIKE ?)")
+        args = [f"%{query}%"] * 5
+
+    if not show_all:
+        where.append("last_user_message IS NOT NULL")
+
+    if archived_only:
+        where.append("archived_at IS NOT NULL")
+    elif not show_all:
+        where.append("archived_at IS NULL")
+
+    if closed_only:
+        where.append("closed_at IS NOT NULL")
+
+    db = connect()
+    db.row_factory = sqlite3.Row
+    clause = f" WHERE {' AND '.join(where)}" if where else ""
+
+    if archived_only:
+        order = "archived_at DESC"
+    elif closed_only:
+        order = "COALESCE(closed_at, updated_at) DESC"
+    else:
+        order = "updated_at DESC"
+
+    return db.execute(f"SELECT * FROM agents{clause} ORDER BY {order}", args).fetchall()
+
+
+def _age(seconds):
+    seconds = max(0, seconds)
+    for unit, size in (("d", 86400), ("h", 3600), ("m", 60)):
+        if seconds >= size:
+            return f"{int(seconds // size)}{unit}"
+    return "now"
+
+
+def _custom_window_label(r):
+    w = (r["window_label"] or "").strip()
+    return w if w and not w.startswith("Window ") else None
+
+
+def _custom_block_label(r):
+    b = (r["block_label"] or "").strip()
+    return b if b and b != "shell" else None
+
+
+def display_label(r):
+    """Show `tab / block` when both custom labels exist and differ, else whichever is set."""
+    w, b = _custom_window_label(r), _custom_block_label(r)
+    if w and b and w != b:
+        return f"{w} / {b}"
+    return b or w
+
+
+def reopen_tab_label(r):
+    """When reopening a split or tab into its own window, name the tab after the block if custom, else the tab."""
+    return _custom_block_label(r) or _custom_window_label(r)
+
+
+def _first_line(r):
+    lines = (r["last_user_message"] or "").strip().splitlines()
+    return lines[0] if lines else ""
+
+
+def _safe_cwd(path):
+    return path if path and os.path.isdir(path) else os.path.expanduser("~")
+
+
+def _short_cwd(path):
+    if not path:
+        return ""
+    home = os.path.expanduser("~")
+    return "~" + path[len(home):] if path.startswith(home + "/") else path
+
+
+def detached_picker_items():
+    """Live blocks currently detached in the background across all Rex sessions."""
+    items = []
+    try:
+        sessions = rex_json("session", "ls").get("sessions", [])
+    except (subprocess.SubprocessError, ValueError):
+        return items
+
+    db = connect()
+    db.row_factory = sqlite3.Row
+
+    for s in sessions:
+        sid, slabel = s["session_id"], s.get("label") or "?"
+        try:
+            blocks = rex_json("block", "ls", "-s", sid).get("blocks", [])
+        except (subprocess.SubprocessError, ValueError):
+            continue
+
+        for b in blocks:
+            if b.get("placement") != "detached":
+                continue
+
+            block_id = b["block_id"]
+            blabel = (b.get("label") or "").strip()
+            custom_blabel = blabel if blabel and blabel != "shell" else None
+
+            row = db.execute("SELECT * FROM agents WHERE block_id = ? ORDER BY updated_at DESC LIMIT 1", (block_id,)).fetchone()
+            fg_name = fg_cwd = status = None
+
+            try:
+                proc = rex_json("block", "call", "-s", sid, "-b", block_id, "process", "{}", flag=None)
+                fg = proc.get("foreground") or {}
+                fg_name = (fg.get("name") or os.path.basename(fg.get("argv0") or "")).lstrip("-") or None
+                fg_cwd = fg.get("cwd")
+            except (subprocess.SubprocessError, ValueError):
+                pass
+
+            try:
+                pstat = rex_json("block", "call", "-s", sid, "-b", block_id, "program_status", flag=None)
+                for rec in pstat.get("records", []):
+                    if not rec.get("id") and rec.get("state"):
+                        status = rec["state"]
+            except (subprocess.SubprocessError, ValueError):
+                pass
+
+            if row:
+                label = display_label(row) or custom_blabel
+                tab_label = reopen_tab_label(row) or custom_blabel
+                prompt = _first_line(row)
+                meta = f'{row["harness"]} · {slabel}'
+                if label:
+                    title = label
+                    subtitle = f"{meta} — {prompt[:160]}" if prompt else meta
+                else:
+                    title = (prompt[:72] if prompt else "") or os.path.basename(row["cwd"] or "") or block_id[-8:]
+                    cwd_text = _short_cwd(fg_cwd or row["cwd"])
+                    subtitle = f"{meta} · {cwd_text}" if cwd_text else meta
+            else:
+                cwd_text = _short_cwd(fg_cwd)
+                title = custom_blabel or fg_name or os.path.basename(fg_cwd or "") or block_id[-8:]
+                parts = [p for p in (fg_name if custom_blabel else None, slabel, cwd_text) if p]
+                subtitle = " · ".join(parts) if parts else slabel
+                tab_label = custom_blabel
+
+            detail = f"bg · {status}" if status else "bg"
+            items.append({
+                "id": f"detached:{block_id}",
+                "kind": "detached",
+                "block_id": block_id,
+                "title": title,
+                "subtitle": subtitle,
+                "detail": detail,
+                "icon": "server",
+                "open": False,
+                "session_id": sid,
+                "session_label": slabel,
+                "tab": tab_label,
+            })
+
+    return items
+
+
+def picker_items(mode="resume"):
+    items = []
+    now = time.time()
+
+    if mode in ("resume", "detached"):
+        items.extend(detached_picker_items())
+    if mode == "detached":
+        return items
+
+    archived = mode == "archived"
+
+    for r in query_rows(None, False, closed_only=not archived, archived_only=archived)[:200]:
+        label = display_label(r)
+        tab_label = reopen_tab_label(r)
+        prompt = _first_line(r)
+        session_label = r["rex_session_label"] or "?"
+        meta = f'{r["harness"]} · {session_label}'
+
+        if label:
+            title = label
+            subtitle = f"{meta} — {prompt[:160]}" if prompt else meta
+        else:
+            title = (prompt[:72] if prompt else "") or os.path.basename(r["cwd"] or "") or r["agent_session_id"][:8]
+            cwd_text = _short_cwd(r["cwd"])
+            subtitle = f"{meta} · {cwd_text}" if cwd_text else meta
+
+        ts = r["archived_at"] if archived else (r["closed_at"] or r["updated_at"])
+        items.append({
+            "id": r["agent_session_id"],
+            "kind": "closed",
+            "title": title,
+            "subtitle": subtitle,
+            "detail": _age(now - ts),
+            "icon": "terminal",
+            "cwd": _safe_cwd(r["cwd"]),
+            "open": False,
+            "session_id": r["rex_session_id"],
+            "session_label": session_label,
+            "harness": r["harness"],
+            "window_id": r["window_id"],
+            "tab": tab_label,
+        })
+
+    return items
+
+
+def cmd_picker(args):
+    if args.archived:
+        mode = "archived"
+    elif args.detached:
+        mode = "detached"
+    elif args.closed:
+        mode = "closed"
+    else:
+        mode = "resume"
+    print(json.dumps(picker_items(mode=mode)))
+
+
+def cmd_list(args):
+    for r in query_rows(args.query, args.all):
+        state = "archived" if r["archived_at"] else ("closed" if r["closed_at"] else (r["status"] or "open"))
+        when = time.strftime("%Y-%m-%d %H:%M", time.localtime(r["updated_at"]))
+        name = display_label(r) or " ".join(_first_line(r).split()[:5]) or os.path.basename(r["cwd"] or "") or r["agent_session_id"][:8]
+        print(f'{when}  {state:8}  {name:32}  {r["agent_session_id"]}  {r["cwd"]}')
+        print(f'    you: {(r["last_user_message"] or "-")[:100]!r}')
+        print(f'    ai:  {(r["last_assistant_message"] or "-")[:100]!r}')
+
+
+def _resolve_ids(db, tokens):
+    ids = []
+    for token in tokens:
+        exact = db.execute("SELECT agent_session_id FROM agents WHERE agent_session_id = ?", (token,)).fetchall()
+        matches = exact or db.execute("SELECT agent_session_id FROM agents WHERE agent_session_id LIKE ?", (f"{token}%",)).fetchall()
+        ids.extend(row[0] for row in matches)
+    return list(dict.fromkeys(ids))
+
+
+def cmd_archive(args):
+    now = time.time()
+    with connect() as db:
+        ids = args.ids if args.exact_ids else _resolve_ids(db, args.ids)
+        if not ids:
+            sys.exit(f"no match for {args.ids!r}")
+        placeholders = ",".join("?" for _ in ids)
+        db.execute(f"UPDATE agents SET archived_at = ? WHERE agent_session_id IN ({placeholders})", [now, *ids])
+    print(f"archived {len(ids)}")
+
+
+def cmd_unarchive(args):
+    with connect() as db:
+        ids = args.ids if args.exact_ids else _resolve_ids(db, args.ids)
+        if not ids:
+            sys.exit(f"no match for {args.ids!r}")
+        placeholders = ",".join("?" for _ in ids)
+        db.execute(f"UPDATE agents SET archived_at = NULL WHERE agent_session_id IN ({placeholders})", ids)
+    print(f"unarchived {len(ids)}")
+
+
+def cmd_delete(args):
+    with connect() as db:
+        ids = args.ids if args.exact_ids else _resolve_ids(db, args.ids)
+        if not ids:
+            sys.exit(f"no match for {args.ids!r}")
+        placeholders = ",".join("?" for _ in ids)
+        db.execute(f"DELETE FROM agents WHERE agent_session_id IN ({placeholders})", ids)
+    print(f"deleted {len(ids)}")
+
+
+def cmd_resume(args):
+    items = picker_items(mode="resume")
+    if args.query:
+        q = args.query.lower()
+        items = [i for i in items if q in (i["title"] + " " + i["subtitle"] + " " + i["id"]).lower()]
+    if not items:
+        sys.exit(f"no matching background or closed session for {args.query!r}")
+    chosen = items[0]
+    # Delegate to the Rex Lua action so init.lua's per-agent flags/commands are the single source of truth.
+    res = rex_run("do", "resume_agent", f"id={chosen['id']}", "--json", timeout=15, check=False)
+    if res.stdout.strip():
+        print(res.stdout.strip())
+    if res.returncode != 0 and "no client is targeted" not in (res.stderr or ""):
+        sys.exit(res.stderr.strip() or f"resume failed (exit {res.returncode})")
+
+
+# ---------------------------------------------------------------------------
+# LaunchAgent daemon management
+# ---------------------------------------------------------------------------
+
+
+def _cli_path():
+    if os.path.isfile(LOCAL_BIN):
+        return LOCAL_BIN
+    return os.path.abspath(__file__)
+
+
+def install_daemon():
+    rex = find_rex()
+    if not os.path.isfile(rex) and not shutil.which(rex):
+        sys.exit("rex is not on PATH")
+
+    path_parts = [
+        os.path.dirname(os.path.abspath(rex)) if os.path.sep in rex else "",
+        os.path.dirname(LOCAL_BIN),
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+        "/usr/bin",
+        "/bin",
+        "/usr/sbin",
+        "/sbin",
+    ]
+    path_env = ":".join(dict.fromkeys(p for p in path_parts if p))
+
+    os.makedirs(STATE_DIR, exist_ok=True)
+    plist = {
+        "Label": DAEMON_LABEL,
+        "ProgramArguments": ["/usr/bin/python3", _cli_path(), "watch"],
+        "EnvironmentVariables": {"PATH": path_env},
+        "RunAtLoad": True,
+        "KeepAlive": {"SuccessfulExit": False},
+        "ThrottleInterval": 30,
+        "StandardOutPath": LOG_PATH,
+        "StandardErrorPath": LOG_PATH,
+    }
+
+    os.makedirs(os.path.dirname(PLIST_PATH), exist_ok=True)
+    with open(PLIST_PATH, "wb") as f:
+        plistlib.dump(plist, f)
+
+    domain = f"gui/{os.getuid()}"
+    subprocess.run(["launchctl", "bootout", f"{domain}/{DAEMON_LABEL}"], capture_output=True)
+    subprocess.run(["launchctl", "bootstrap", domain, PLIST_PATH], check=True)
+    print(f"loaded {DAEMON_LABEL}")
+
+
+def uninstall_daemon():
+    subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}/{DAEMON_LABEL}"], capture_output=True)
+    if os.path.exists(PLIST_PATH):
+        os.remove(PLIST_PATH)
+        return True
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Setup, doctor & uninstall
+# ---------------------------------------------------------------------------
+
+
+def _lua_quote(s):
+    return json.dumps(s)
+
+
+def _render_init_block(agent_flags):
+    non_empty = {name: flags for name, flags in agent_flags.items() if flags}
+    if not non_empty:
+        body = 'require("rex_agents").setup()'
+    else:
+        lines = ['require("rex_agents").setup({', "  agents = {"]
+        for name, flags in non_empty.items():
+            lua_flags = ", ".join(_lua_quote(f) for f in flags)
+            lines.append(f"    {name} = {{ flags = {{ {lua_flags} }} }},")
+        lines.extend(["  },", "})"])
+        body = "\n".join(lines)
+    return f"{INIT_START_MARKER}\n{body}\n{INIT_END_MARKER}"
+
+
+def _update_init_lua(block, auto_yes=False, no_edit=False):
+    existing = open(REX_INIT_LUA).read() if os.path.isfile(REX_INIT_LUA) else ""
+    has_markers = INIT_START_MARKER in existing and INIT_END_MARKER in existing
+    has_custom_require = not has_markers and bool(re.search(r"""require\s*\(?\s*['"]rex_agents['"]""", existing))
+
+    if has_custom_require:
+        print(f"\nFound custom `require(\"rex_agents\")` in {REX_INIT_LUA}; leaving it untouched.")
+        print("Suggested config snippet:\n")
+        print(block)
+        return False
+
+    if no_edit:
+        print(f"\nAdd this to {REX_INIT_LUA} and run `rex config reload`:\n")
+        print(block)
+        return False
+
+    action_desc = "Update the rex-agents block in" if has_markers else "Append the rex-agents block to"
+    if not auto_yes:
+        if not sys.stdin.isatty():
+            print(f"\nNon-interactive shell; add this to {REX_INIT_LUA}:\n")
+            print(block)
+            return False
+        ans = input(f"\n{action_desc} {REX_INIT_LUA}? [Y/n] ").strip().lower()
+        if ans not in ("", "y", "yes"):
+            print("\nSkipped editing init.lua. Paste this whenever you're ready:\n")
+            print(block)
+            return False
+
+    os.makedirs(REX_CONFIG_DIR, exist_ok=True)
+    if has_markers:
+        pattern = re.compile(re.escape(INIT_START_MARKER) + r".*?" + re.escape(INIT_END_MARKER), re.DOTALL)
+        updated = pattern.sub(block, existing, count=1)
+    else:
+        sep = "\n\n" if existing and not existing.endswith("\n\n") else ("\n" if existing and not existing.endswith("\n") else "")
+        updated = f"{existing.rstrip()}{sep}{block}\n" if existing.strip() else f"{block}\n"
+
+    with open(REX_INIT_LUA, "w") as f:
+        f.write(updated)
+    print(f"updated {REX_INIT_LUA}")
+    return True
+
+
+def _remove_init_block():
+    if not os.path.isfile(REX_INIT_LUA):
+        return False
+    existing = open(REX_INIT_LUA).read()
+    if INIT_START_MARKER not in existing or INIT_END_MARKER not in existing:
+        return False
+    pattern = re.compile(r"\n?" + re.escape(INIT_START_MARKER) + r".*?" + re.escape(INIT_END_MARKER) + r"\n?", re.DOTALL)
+    updated = pattern.sub("\n", existing, count=1).strip()
+    with open(REX_INIT_LUA, "w") as f:
+        f.write((updated + "\n") if updated else "")
+    return True
+
+
+def cmd_setup(args):
+    interactive = not args.non_interactive and sys.stdin.isatty()
+    cli_path = _cli_path()
+
+    print("Checking Rex...")
+    try:
+        who = rex_json("whoami")
+        rev = int(who.get("api_revision") or 0)
+        ver = who.get("rex_version", "unknown")
+        if rev < MIN_API_REVISION:
+            print(f"  WARN: Running Rex Server is {ver} (API rev {rev}); rex.ui.pick requires API rev {MIN_API_REVISION}+.")
+            print("        Update Rex Server in Rex.app > Settings > Server > Rex Server.")
+        else:
+            print(f"  OK: Rex Server {ver} (API rev {rev})")
+    except Exception as err:
+        print(f"  WARN: Could not query Rex Server ({err}). Setup will continue; reload Rex config once it's running.")
+
+    detected = [h for h in HARNESSES.values() if h.detect()]
+    if not detected:
+        print("  WARN: No supported harnesses detected (Claude Code / Antigravity). You can still configure them in init.lua.")
+
+    flag_overrides = {
+        "claude": shlex.split(args.claude_flags) if args.claude_flags is not None else None,
+        "antigravity": shlex.split(args.antigravity_flags) if args.antigravity_flags is not None else None,
+    }
+
+    agent_flags = {}
+    for harness in detected:
+        if flag_overrides.get(harness.name) is not None:
+            agent_flags[harness.name] = flag_overrides[harness.name]
+        elif interactive:
+            prompt = (
+                f"\nDefault resume flags for {harness.display_name} "
+                f"(appended to `{harness.default_bin} {harness.resume_flag} <id>`, Enter for none): "
+            )
+            raw = input(prompt).strip()
+            agent_flags[harness.name] = shlex.split(raw) if raw else []
+        else:
+            agent_flags[harness.name] = []
+
+    if not args.skip_hooks:
+        for harness in detected:
+            harness.install_hooks(cli_path)
+            print(f"  installed {harness.display_name} hooks")
+
+    block = _render_init_block(agent_flags)
+    edited = _update_init_lua(block, auto_yes=args.yes, no_edit=args.no_edit_init)
+
+    if edited:
+        chk = rex_run("config", "check", check=False)
+        if chk.returncode != 0:
+            print(f"  WARN: rex config check reported issues:\n{chk.stdout}{chk.stderr}")
+        else:
+            rel = rex_run("config", "reload", check=False)
+            if rel.returncode == 0:
+                print(f"  reloaded Rex config ({rel.stdout.strip()})")
+            else:
+                print(f"  WARN: rex config reload failed: {rel.stderr.strip()}")
+
+    if not args.skip_daemon:
+        install_daemon()
+
+    print("\nSetup complete! Shortcuts (customizable in ~/.config/rex/init.lua):")
+    print("  ⌥⌘R   Resume closed agent or reattach background pane")
+    print("  ⌥⌘B   Send current pane to background (keeps running)")
+    print("  ⇧⌥⌘R  Archive old closed sessions")
+    print("  ⇧⌘P   Palette actions: Unarchive Sessions, Kill Background Panes")
+
+
+def cmd_doctor():
+    ok = True
+
+    def status(level, msg):
+        nonlocal ok
+        if level == "FAIL":
+            ok = False
+        print(f"[{level:4}] {msg}")
+
+    rex = find_rex()
+    try:
+        who = rex_json("whoami")
+        rev = int(who.get("api_revision") or 0)
+        ver = who.get("rex_version", "?")
+        if rev >= MIN_API_REVISION:
+            status("OK", f"Rex Server {ver} (API rev {rev}) via {rex}")
+        else:
+            status("FAIL", f"Rex Server {ver} has API rev {rev}; need {MIN_API_REVISION}+ for rex.ui.pick")
+    except Exception as err:
+        status("FAIL", f"Rex Server unreachable ({err})")
+
+    if os.path.isfile(LOCAL_BIN) and os.access(LOCAL_BIN, os.X_OK):
+        status("OK", f"CLI installed at {LOCAL_BIN}")
+    else:
+        status("WARN", f"CLI not symlinked at {LOCAL_BIN} (running from {os.path.abspath(__file__)})")
+
+    if os.path.isfile(REX_MODULE_LUA):
+        status("OK", f"Lua module present at {REX_MODULE_LUA}")
+    else:
+        status("FAIL", f"Lua module missing at {REX_MODULE_LUA}")
+
+    chk = rex_run("config", "check", check=False)
+    if chk.returncode == 0:
+        status("OK", f"rex config check passed ({REX_INIT_LUA})")
+    else:
+        status("FAIL", f"rex config check failed: {(chk.stderr or chk.stdout).strip()}")
+
+    act = rex_run("actions", check=False)
+    expected = ("resume_agent", "background_block", "archive_agents", "unarchive_agents", "kill_background_panes")
+    missing = [a for a in expected if a not in (act.stdout or "")]
+    if not missing:
+        status("OK", f"All {len(expected)} Rex actions registered")
+    else:
+        status("FAIL", f"Missing Rex actions: {', '.join(missing)} (is rex_agents required in init.lua?)")
+
+    for h in HARNESSES.values():
+        if h.detect():
+            if h.hooks_installed():
+                status("OK", f"{h.display_name} hooks installed")
+            else:
+                status("WARN", f"{h.display_name} detected but hooks not installed (run `rex-agents setup`)")
+
+    lc = subprocess.run(["launchctl", "list"], capture_output=True, text=True)
+    daemon_line = next((l for l in lc.stdout.splitlines() if DAEMON_LABEL in l), None)
+    if daemon_line:
+        parts = daemon_line.split()
+        pid = parts[0] if parts else "-"
+        if pid != "-":
+            status("OK", f"Watcher LaunchAgent running ({DAEMON_LABEL}, pid {pid})")
+        else:
+            status("WARN", f"Watcher LaunchAgent loaded but not running ({daemon_line}); check {LOG_PATH}")
+    else:
+        status("FAIL", f"Watcher LaunchAgent {DAEMON_LABEL} not loaded (run `rex-agents install-daemon`)")
+
+    try:
+        with connect() as db:
+            total = db.execute("SELECT count(*) FROM agents").fetchone()[0]
+            open_n = db.execute("SELECT count(*) FROM agents WHERE closed_at IS NULL AND last_user_message IS NOT NULL").fetchone()[0]
+            closed_n = db.execute("SELECT count(*) FROM agents WHERE closed_at IS NOT NULL AND archived_at IS NULL AND last_user_message IS NOT NULL").fetchone()[0]
+            arch_n = db.execute("SELECT count(*) FROM agents WHERE archived_at IS NOT NULL").fetchone()[0]
+        status("OK", f"Database {DB_PATH} ({total} rows: {open_n} open, {closed_n} closed, {arch_n} archived)")
+    except Exception as err:
+        status("FAIL", f"Database error: {err}")
+
+    if not ok:
+        sys.exit(1)
+
+
+def cmd_uninstall(args):
+    if uninstall_daemon():
+        print(f"removed LaunchAgent {DAEMON_LABEL}")
+
+    for h in HARNESSES.values():
+        if h.uninstall_hooks():
+            print(f"removed {h.display_name} hooks")
+
+    if _remove_init_block():
+        print(f"removed rex-agents block from {REX_INIT_LUA}")
+        rex_run("config", "reload", check=False)
+
+    for link in (REX_MODULE_LUA, LOCAL_BIN):
+        if os.path.islink(link):
+            os.remove(link)
+            print(f"removed symlink {link}")
+
+    if args.purge and os.path.isdir(STATE_DIR):
+        shutil.rmtree(STATE_DIR)
+        print(f"purged {STATE_DIR}")
+    elif os.path.isdir(STATE_DIR):
+        print(f"kept database in {STATE_DIR} (pass --purge to remove)")
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(prog="rex-agents", description="Resume closed AI agents and manage background panes in Rex.")
+    sub = parser.add_subparsers(dest="cmd")
+
+    p_rec = sub.add_parser("record")
+    p_rec.add_argument("harness")
+
+    p_turn = sub.add_parser("turn")
+    p_turn.add_argument("harness")
+
+    sub.add_parser("watch")
+    sub.add_parser("reconcile")
+
+    p_list = sub.add_parser("list")
+    p_list.add_argument("query", nargs="?")
+    p_list.add_argument("--all", action="store_true")
+
+    p_pick = sub.add_parser("picker")
+    p_pick.add_argument("--closed", action="store_true")
+    p_pick.add_argument("--detached", action="store_true")
+    p_pick.add_argument("--archived", action="store_true")
+
+    for name in ("archive", "unarchive", "delete"):
+        p = sub.add_parser(name)
+        p.add_argument("--ids", dest="exact_ids", action="store_true")
+        p.add_argument("ids", nargs="+")
+
+    p_res = sub.add_parser("resume")
+    p_res.add_argument("query", nargs="?")
+
+    p_setup = sub.add_parser("setup")
+    p_setup.add_argument("--non-interactive", action="store_true")
+    p_setup.add_argument("--yes", action="store_true")
+    p_setup.add_argument("--no-edit-init", action="store_true")
+    p_setup.add_argument("--skip-hooks", action="store_true")
+    p_setup.add_argument("--skip-daemon", action="store_true")
+    p_setup.add_argument("--claude-flags", default=None)
+    p_setup.add_argument("--antigravity-flags", default=None)
+
+    sub.add_parser("doctor")
+    sub.add_parser("install-daemon")
+
+    p_un = sub.add_parser("uninstall")
+    p_un.add_argument("--purge", action="store_true")
+
+    return parser
+
+
+def main():
+    parser = build_parser()
+    args = parser.parse_args()
+
+    if args.cmd in ("record", "turn"):
+        try:
+            {"record": cmd_record, "turn": cmd_turn}[args.cmd](args.harness)
+        except Exception as error:
+            print(f"rex-agents: {error}", file=sys.stderr)
+    elif args.cmd == "watch":
+        cmd_watch()
+    elif args.cmd == "reconcile":
+        reconcile(True)
+    elif args.cmd == "list":
+        cmd_list(args)
+    elif args.cmd == "picker":
+        cmd_picker(args)
+    elif args.cmd == "archive":
+        cmd_archive(args)
+    elif args.cmd == "unarchive":
+        cmd_unarchive(args)
+    elif args.cmd == "delete":
+        cmd_delete(args)
+    elif args.cmd == "resume":
+        cmd_resume(args)
+    elif args.cmd == "setup":
+        cmd_setup(args)
+    elif args.cmd == "doctor":
+        cmd_doctor()
+    elif args.cmd == "install-daemon":
+        install_daemon()
+    elif args.cmd == "uninstall":
+        cmd_uninstall(args)
+    else:
+        parser.print_help()
+
+
+if __name__ == "__main__":
+    main()
