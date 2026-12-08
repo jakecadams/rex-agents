@@ -1,14 +1,16 @@
 -- rex_agents.lua — Rex Lua module for resuming closed AI agent sessions
 -- and detaching/reattaching live background panes via native rex.ui.pick.
 --
+-- Lifecycle: open (or bg) -> closed (⌥⌘R) -> archived (⇧⌘P) -> deleted (after archive_retention_days)
+--
 -- Usage in ~/.config/rex/init.lua:
 --   require("rex_agents").setup({
 --     keys = {
 --       resume     = "alt+cmd+r",       -- set to false to disable
 --       background = "alt+cmd+b",
 --     },
---     recreate_session = true,
---     retention_days   = 30,            -- auto-delete closed rows older than N days (false/0 to keep forever)
+--     recreate_session       = true,
+--     archive_retention_days = 30,      -- auto-delete archived rows after N days (false/0 to keep forever)
 --     agents = {
 --       claude      = { flags = { "--dangerously-skip-permissions" } },
 --       antigravity = { bin = "agy", flags = { "--dangerously-skip-permissions" } },
@@ -20,7 +22,8 @@ local M = {}
 local DEFAULT_KEYS = {
   resume          = "alt+cmd+r",
   background      = "alt+cmd+b",
-  delete          = false,
+  archive         = false,
+  unarchive       = false,
   kill_background = false,
 }
 
@@ -159,13 +162,23 @@ function M.setup(opts)
   opts = opts or {}
   local cli = resolve_cli(opts.cli)
   local recreate_session = opts.recreate_session ~= false
-  local retention_days = opts.retention_days
-  if retention_days == nil then retention_days = 30 end
+  local archive_retention_days = opts.archive_retention_days
+  if archive_retention_days == nil then archive_retention_days = 30 end
   local agents = merge_agent_config(DEFAULT_AGENTS, opts.agents)
 
   local keys = {}
   for k, v in pairs(DEFAULT_KEYS) do keys[k] = v end
   for k, v in pairs(opts.keys or {}) do keys[k] = v end
+
+  local function with_retention(base_args)
+    local out = {}
+    for _, a in ipairs(base_args or {}) do out[#out + 1] = a end
+    if type(archive_retention_days) == "number" and archive_retention_days > 0 then
+      out[#out + 1] = "--archive-retention-days"
+      out[#out + 1] = tostring(archive_retention_days)
+    end
+    return out
+  end
 
   -- 1. Send current pane to background (detach without closing process)
   rex.action{
@@ -218,12 +231,7 @@ function M.setup(opts)
     keywords = "claude antigravity agy closed background detached tab history restore",
     args     = { id = "string?" },
     run      = function(ctx, args)
-      local picker_args = {}
-      if type(retention_days) == "number" and retention_days > 0 then
-        picker_args = { "--max-age-days", tostring(retention_days) }
-      end
-
-      local items, by_id = load_picker_rows(cli, picker_args)
+      local items, by_id = load_picker_rows(cli, with_retention())
 
       local picked_id = args.id
       if picked_id == nil then
@@ -376,23 +384,17 @@ function M.setup(opts)
     end,
   }
 
-  -- 3. Multi-select delete over closed sessions (palette-only by default; leaves agent transcripts intact)
+  -- 3. Multi-select archive over closed sessions (palette-only by default; auto-deleted after archive_retention_days)
   rex.action{
-    name     = "delete_agents",
-    title    = "Agents: Delete Closed Sessions…",
+    name     = "archive_agents",
+    title    = "Agents: Archive Closed Sessions…",
     category = "Agents",
-    keywords = "claude antigravity agy delete remove archive hide clear history",
+    keywords = "claude antigravity agy archive delete remove hide clear history",
     run      = function(ctx)
-      local picker_args = { "--closed" }
-      if type(retention_days) == "number" and retention_days > 0 then
-        picker_args[#picker_args + 1] = "--max-age-days"
-        picker_args[#picker_args + 1] = tostring(retention_days)
-      end
-
-      local items = load_picker_rows(cli, picker_args)
+      local items = load_picker_rows(cli, with_retention({ "--closed" }))
       if #items == 0 then
         rex.ui.pick{
-          title       = "No closed agent sessions to delete",
+          title       = "No closed agent sessions to archive",
           placeholder = "All clear",
           items       = {},
         }
@@ -400,33 +402,77 @@ function M.setup(opts)
       end
 
       local ids, why, detail = rex.ui.pick{
-        title       = "Delete closed agents",
-        placeholder = "Select sessions to remove, then press ⌘Return…",
+        title       = "Archive closed agents",
+        placeholder = "Select sessions to archive, then press ⌘Return…",
         multiple    = true,
-        confirm     = "Delete",
+        confirm     = "Archive",
         items       = items,
       }
       if ids == nil then
         if why ~= "cancelled" then
-          rex.log("warn", "delete_agents: pick ended (" .. tostring(why) .. ") " .. tostring(detail or ""))
+          rex.log("warn", "archive_agents: pick ended (" .. tostring(why) .. ") " .. tostring(detail or ""))
         end
         return
       end
       if #ids == 0 then return end
 
-      local argv = { cli, "delete", "--ids" }
+      local argv = { cli, "archive", "--ids" }
       for _, id in ipairs(ids) do argv[#argv + 1] = id end
 
       local out, err = rex.exec(argv, { timeout = 10 })
       if out == nil or not out.ok then
-        error("delete failed: " .. tostring(err or (out and out.stderr)), 0)
+        error("archive failed: " .. tostring(err or (out and out.stderr)), 0)
       end
 
-      return { deleted = #ids }
+      return { archived = #ids }
     end,
   }
 
-  -- 4. Multi-select kill over live detached background panes (palette-only by default)
+  -- 4. Multi-select unarchive over archived sessions (palette-only by default)
+  rex.action{
+    name     = "unarchive_agents",
+    title    = "Agents: Unarchive Sessions…",
+    category = "Agents",
+    keywords = "claude antigravity agy restore show archived history",
+    run      = function(ctx)
+      local items = load_picker_rows(cli, with_retention({ "--archived" }))
+      if #items == 0 then
+        rex.ui.pick{
+          title       = "No archived agent sessions",
+          placeholder = "Archived sessions appear here until purged",
+          items       = {},
+        }
+        return
+      end
+
+      local ids, why, detail = rex.ui.pick{
+        title       = "Restore archived agents",
+        placeholder = "Select sessions to restore, then press ⌘Return…",
+        multiple    = true,
+        confirm     = "Restore",
+        items       = items,
+      }
+      if ids == nil then
+        if why ~= "cancelled" then
+          rex.log("warn", "unarchive_agents: pick ended (" .. tostring(why) .. ") " .. tostring(detail or ""))
+        end
+        return
+      end
+      if #ids == 0 then return end
+
+      local argv = { cli, "unarchive", "--ids" }
+      for _, id in ipairs(ids) do argv[#argv + 1] = id end
+
+      local out, err = rex.exec(argv, { timeout = 10 })
+      if out == nil or not out.ok then
+        error("unarchive failed: " .. tostring(err or (out and out.stderr)), 0)
+      end
+
+      return { restored = #ids }
+    end,
+  }
+
+  -- 5. Multi-select kill over live detached background panes (palette-only by default)
   rex.action{
     name     = "kill_background_panes",
     title    = "Pane: Kill Background Panes…",
@@ -481,7 +527,8 @@ function M.setup(opts)
 
   if keys.background then rex.bind(keys.background, "background_block") end
   if keys.resume then rex.bind(keys.resume, "resume_agent") end
-  if keys.delete then rex.bind(keys.delete, "delete_agents") end
+  if keys.archive then rex.bind(keys.archive, "archive_agents") end
+  if keys.unarchive then rex.bind(keys.unarchive, "unarchive_agents") end
   if keys.kill_background then rex.bind(keys.kill_background, "kill_background_panes") end
 end
 

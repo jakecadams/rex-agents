@@ -4,7 +4,7 @@ Native session registry, quick-resume picker, and background pane manager for AI
 
 - **Resume closed agent sessions** (`Claude Code` and `Antigravity / agy`) via Rex's native `rex.ui.pick` palette — always reopening in the session's original Rex session (recreating it if deleted) and jumping straight there without Remote Control.
 - **Send any pane to the background** (`session.detach_block`) so it disappears from your sidebar while its process keeps running untouched, then **reattach live** into its own tab with zero restart and full scrollback intact.
-- **Auto-expiring history:** Closed registry rows older than `retention_days` (default 30 days) are automatically pruned from SQLite, without touching Claude or Antigravity's own conversation files on disk.
+- **Clean lifecycle (`open → closed → archive → delete`):** Archive old closed sessions from the Command Palette (`⇧⌘P`, no intrusive shortcut); archived rows stay recoverable until `archive_retention_days` (default 30 days) auto-deletes them from SQLite, without touching Claude or Antigravity transcripts on disk.
 - **Zero dependencies:** pure Python 3 standard library + Rex Lua + SQLite.
 
 ## Requirements
@@ -44,7 +44,8 @@ cd rex-agents && git pull && rex config reload && rex-agents install-daemon
 | --- | --- | --- |
 | `⌥⌘R` | `Agents: Resume or Reattach…` | Unified native picker: live background panes at top (`bg` / `bg · working` / `bg · done`), closed agent sessions below. Reattaches live blocks or resumes closed sessions in their original Rex session. |
 | `⌥⌘B` | `Pane: Send to Background (Keep Running)` | Detaches the focused pane (and hides its tab if it was the only pane) while keeping its process running. |
-| `⇧⌘P` | `Agents: Delete Closed Sessions…` | Multi-select picker (`⌘Return`) to remove old closed sessions from the registry (leaves transcripts on disk untouched). |
+| `⇧⌘P` | `Agents: Archive Closed Sessions…` | Multi-select picker (`⌘Return`) to archive old closed sessions (no default shortcut). |
+| `⇧⌘P` | `Agents: Unarchive Sessions…` | Multi-select picker to restore archived sessions before they expire. |
 | `⇧⌘P` | `Pane: Kill Background Panes…` | Multi-select picker to terminate detached background panes without reattaching them. |
 
 ## Configuration (`~/.config/rex/init.lua`)
@@ -57,16 +58,17 @@ require("rex_agents").setup({
   keys = {
     resume          = "alt+cmd+r",
     background      = "alt+cmd+b",
-    delete          = false,
+    archive         = false,
+    unarchive       = false,
     kill_background = false,
   },
 
   -- Recreate the original Rex session if it was destroyed (default: true)
   recreate_session = true,
 
-  -- Auto-delete closed sessions from the registry after N days (default: 30; false or 0 keeps forever).
+  -- Auto-delete archived rows from the registry after N days (default: 30; false or 0 keeps forever).
   -- Only removes rows from rex-agents' SQLite index; Claude/Antigravity transcripts on disk are untouched.
-  retention_days = 30,
+  archive_retention_days = 30,
 
   -- Per-agent resume defaults (default flags are empty `{}`):
   agents = {
@@ -100,10 +102,12 @@ rex config check && rex config reload
 
 ```sh
 rex-agents doctor              # Verify Rex Server API, config, hooks, watcher, and DB
-rex-agents list [query]        # List tracked sessions (--all includes empty sessions)
+rex-agents list [query]        # List tracked sessions (--all includes archived & empty)
 rex-agents resume [query]      # Resume/reattach best match (delegates to init.lua config)
+rex-agents archive <id...>     # Archive sessions (hidden from ⌥⌘R)
+rex-agents unarchive <id...>   # Restore archived sessions
 rex-agents delete <id...>      # Permanently remove rows from SQLite (prefix match supported)
-rex-agents prune --days 30     # Delete closed rows older than N days
+rex-agents prune --days 30     # Delete archived rows older than N days
 rex-agents reconcile           # Force a live sync with Rex right now
 ```
 
