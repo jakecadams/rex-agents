@@ -20,6 +20,7 @@ local M = {}
 local DEFAULT_KEYS = {
   resume          = "alt+cmd+r",
   background      = "alt+cmd+b",
+  delete          = false,
   kill_background = false,
 }
 
@@ -375,7 +376,57 @@ function M.setup(opts)
     end,
   }
 
-  -- 3. Multi-select kill over live detached background panes (palette-only by default)
+  -- 3. Multi-select delete over closed sessions (palette-only by default; leaves agent transcripts intact)
+  rex.action{
+    name     = "delete_agents",
+    title    = "Agents: Delete Closed Sessions…",
+    category = "Agents",
+    keywords = "claude antigravity agy delete remove archive hide clear history",
+    run      = function(ctx)
+      local picker_args = { "--closed" }
+      if type(retention_days) == "number" and retention_days > 0 then
+        picker_args[#picker_args + 1] = "--max-age-days"
+        picker_args[#picker_args + 1] = tostring(retention_days)
+      end
+
+      local items = load_picker_rows(cli, picker_args)
+      if #items == 0 then
+        rex.ui.pick{
+          title       = "No closed agent sessions to delete",
+          placeholder = "All clear",
+          items       = {},
+        }
+        return
+      end
+
+      local ids, why, detail = rex.ui.pick{
+        title       = "Delete closed agents",
+        placeholder = "Select sessions to remove, then press ⌘Return…",
+        multiple    = true,
+        confirm     = "Delete",
+        items       = items,
+      }
+      if ids == nil then
+        if why ~= "cancelled" then
+          rex.log("warn", "delete_agents: pick ended (" .. tostring(why) .. ") " .. tostring(detail or ""))
+        end
+        return
+      end
+      if #ids == 0 then return end
+
+      local argv = { cli, "delete", "--ids" }
+      for _, id in ipairs(ids) do argv[#argv + 1] = id end
+
+      local out, err = rex.exec(argv, { timeout = 10 })
+      if out == nil or not out.ok then
+        error("delete failed: " .. tostring(err or (out and out.stderr)), 0)
+      end
+
+      return { deleted = #ids }
+    end,
+  }
+
+  -- 4. Multi-select kill over live detached background panes (palette-only by default)
   rex.action{
     name     = "kill_background_panes",
     title    = "Pane: Kill Background Panes…",
@@ -430,6 +481,7 @@ function M.setup(opts)
 
   if keys.background then rex.bind(keys.background, "background_block") end
   if keys.resume then rex.bind(keys.resume, "resume_agent") end
+  if keys.delete then rex.bind(keys.delete, "delete_agents") end
   if keys.kill_background then rex.bind(keys.kill_background, "kill_background_panes") end
 end
 

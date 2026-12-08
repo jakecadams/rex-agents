@@ -7,7 +7,7 @@ Commands:
   watch              Follows `rex events --all` for renames, closes, status, and process changes.
   reconcile          Syncs SQLite rows with live Rex windows, detached blocks, and running agents.
   list [query]       Lists recorded sessions (`--all` includes empty sessions).
-  picker             Prints JSON items for rex_agents.lua (`--detached`, `--max-age-days N`).
+  picker             Prints JSON items for rex_agents.lua (`--closed`, `--detached`, `--max-age-days N`).
   delete <id...>     Permanently deletes sessions from the SQLite registry.
   prune --days N     Deletes closed sessions older than N days from the SQLite registry.
   resume [query]     Resumes or reattaches the best matching session via `rex do resume_agent`.
@@ -965,7 +965,12 @@ def picker_items(mode="resume", max_age_days=None):
 
 
 def cmd_picker(args):
-    mode = "detached" if args.detached else "resume"
+    if args.detached:
+        mode = "detached"
+    elif args.closed:
+        mode = "closed"
+    else:
+        mode = "resume"
     print(json.dumps(picker_items(mode=mode, max_age_days=args.max_age_days)))
 
 
@@ -1220,7 +1225,7 @@ def cmd_setup(args):
     print("\nSetup complete! Shortcuts (customizable in ~/.config/rex/init.lua):")
     print("  ⌥⌘R   Resume closed agent or reattach background pane")
     print("  ⌥⌘B   Send current pane to background (keeps running)")
-    print("  ⇧⌘P   Palette action: Kill Background Panes")
+    print("  ⇧⌘P   Palette actions: Delete Closed Sessions, Kill Background Panes")
 
 
 def cmd_doctor():
@@ -1261,7 +1266,7 @@ def cmd_doctor():
         status("FAIL", f"rex config check failed: {(chk.stderr or chk.stdout).strip()}")
 
     act = rex_run("actions", check=False)
-    expected = ("resume_agent", "background_block", "kill_background_panes")
+    expected = ("resume_agent", "background_block", "delete_agents", "kill_background_panes")
     missing = [a for a in expected if a not in (act.stdout or "")]
     if not missing:
         status("OK", f"All {len(expected)} Rex actions registered")
@@ -1347,6 +1352,7 @@ def build_parser():
     p_list.add_argument("--all", action="store_true")
 
     p_pick = sub.add_parser("picker")
+    p_pick.add_argument("--closed", action="store_true")
     p_pick.add_argument("--detached", action="store_true")
     p_pick.add_argument("--max-age-days", type=float, default=None)
 
