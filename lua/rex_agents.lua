@@ -12,7 +12,7 @@
 --     },
 --     recreate_session       = true,
 --     archive_retention_days = 30,      -- auto-delete archived rows after N days (false/0 to keep forever)
---     auto_update            = false,   -- true or { interval_hours = 1, remote = "origin", branch = "main" }
+--     auto_update            = true,    -- set to false to disable, or { interval_hours = 1, remote = "origin", branch = "main" }
 --     agents = {
 --       claude      = { flags = { "--dangerously-skip-permissions" } },
 --       antigravity = { bin = "agy", flags = { "--dangerously-skip-permissions" } },
@@ -164,13 +164,13 @@ local function sync_auto_update_config(auto_update)
   local home = os.getenv("HOME")
   if not home or home == "" then return end
 
-  local enabled = false
+  local enabled = true
   local interval_hours = 1
   local remote = "origin"
   local branch = "main"
 
-  if auto_update == true then
-    enabled = true
+  if auto_update == false then
+    enabled = false
   elseif type(auto_update) == "table" then
     enabled = auto_update.enabled ~= false
     if type(auto_update.interval_hours) == "number" and auto_update.interval_hours > 0 then

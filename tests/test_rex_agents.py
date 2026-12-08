@@ -383,19 +383,24 @@ class AutoUpdateTests(unittest.TestCase):
 
     def test_is_update_due_respects_enabled_and_interval(self):
         now = 10_000.0
+        self.assertTrue(mod.load_auto_update_config()["enabled"])
         self.assertFalse(mod.is_update_due({"enabled": False, "interval_hours": 1}, {}, now=now))
         self.assertTrue(mod.is_update_due({"enabled": True, "interval_hours": 1}, {}, now=now))
         self.assertFalse(mod.is_update_due({"enabled": True, "interval_hours": 1}, {"last_check_at": now - 1800}, now=now))
         self.assertTrue(mod.is_update_due({"enabled": True, "interval_hours": 1}, {"last_check_at": now - 3601}, now=now))
 
     def test_render_init_block_with_auto_update(self):
-        block = mod._render_init_block({"claude": ["--flag"]}, auto_update=True)
-        self.assertIn("auto_update = true,", block)
-        self.assertIn('claude = { flags = { "--flag" } },', block)
+        default_block = mod._render_init_block({"claude": ["--flag"]}, auto_update=True)
+        self.assertNotIn("auto_update", default_block)
+        self.assertIn('claude = { flags = { "--flag" } },', default_block)
 
-        only_auto = mod._render_init_block({}, auto_update=True)
-        self.assertIn("auto_update = true,", only_auto)
-        self.assertNotIn("agents =", only_auto)
+        opt_out_block = mod._render_init_block({"claude": ["--flag"]}, auto_update=False)
+        self.assertIn("auto_update = false,", opt_out_block)
+        self.assertIn('claude = { flags = { "--flag" } },', opt_out_block)
+
+        only_opt_out = mod._render_init_block({}, auto_update=False)
+        self.assertIn("auto_update = false,", only_opt_out)
+        self.assertNotIn("agents =", only_opt_out)
 
     def test_run_update_lifecycle_and_safety_guards(self):
         seed, clone = self._make_remote_and_clone()

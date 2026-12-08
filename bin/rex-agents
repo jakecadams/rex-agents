@@ -49,7 +49,7 @@ AUTO_UPDATE_CONFIG_PATH = os.path.join(STATE_DIR, "auto-update.json")
 AUTO_UPDATE_STATE_PATH = os.path.join(STATE_DIR, "auto-update-state.json")
 
 DEFAULT_AUTO_UPDATE = {
-    "enabled": False,
+    "enabled": True,
     "interval_hours": 1,
     "remote": "origin",
     "branch": "main",
@@ -1863,14 +1863,14 @@ def _lua_quote(s):
     return json.dumps(s)
 
 
-def _render_init_block(agent_flags, auto_update=False):
+def _render_init_block(agent_flags, auto_update=True):
     non_empty = {name: flags for name, flags in agent_flags.items() if flags}
-    if not non_empty and not auto_update:
+    if not non_empty and auto_update:
         body = 'require("rex_agents").setup()'
     else:
         lines = ['require("rex_agents").setup({']
-        if auto_update:
-            lines.append("  auto_update = true,")
+        if not auto_update:
+            lines.append("  auto_update = false,")
         if non_empty:
             lines.append("  agents = {")
             for name, flags in non_empty.items():
@@ -1982,10 +1982,10 @@ def cmd_setup(args):
         else:
             agent_flags[harness.name] = []
 
-    auto_update = bool(args.auto_update)
-    if not args.auto_update and interactive:
-        ans = input("\nEnable automatic git pull updates in the background? [y/N] ").strip().lower()
-        auto_update = ans in ("y", "yes")
+    auto_update = not args.no_auto_update
+    if not args.no_auto_update and interactive:
+        ans = input("\nEnable automatic git pull updates in the background? [Y/n] ").strip().lower()
+        auto_update = ans in ("", "y", "yes")
 
     if not args.skip_hooks:
         for harness in detected:
@@ -2112,7 +2112,7 @@ def cmd_doctor():
         level = "WARN" if upd_state.get("status") == "error" else "OK"
         status(level, f"Auto-update enabled ({detail})")
     else:
-        status("INFO", "Auto-update disabled (set auto_update = true in init.lua to enable)")
+        status("INFO", "Auto-update disabled (remove auto_update = false in init.lua to re-enable)")
 
     if not ok:
         sys.exit(1)
@@ -2192,7 +2192,7 @@ def build_parser():
     p_setup.add_argument("--skip-hooks", action="store_true")
     p_setup.add_argument("--skip-daemon", action="store_true")
     p_setup.add_argument("--skip-backfill", action="store_true")
-    p_setup.add_argument("--auto-update", action="store_true")
+    p_setup.add_argument("--no-auto-update", action="store_true")
     p_setup.add_argument("--claude-flags", default=None)
     p_setup.add_argument("--antigravity-flags", default=None)
 

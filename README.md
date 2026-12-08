@@ -27,19 +27,17 @@ cd rex-agents
 2. Runs interactive `rex-agents setup`:
    - Checks your Rex Server API revision.
    - Detects installed harnesses (`Claude Code`, `Antigravity`).
-   - Prompts you for any default resume flags per agent (press Enter for none).
+   - Prompts you for any default resume flags per agent (press Enter for none) and whether to keep automatic background updates enabled (defaults to yes; pass `--no-auto-update` to opt out).
    - Idempotently registers `SessionStart` / `UserPromptSubmit` / `Stop` (Claude Code) and `SessionStart` / `PreInvocation` / `Stop` (Antigravity) hooks so prompts are captured before a turn even finishes.
    - Asks before appending a marked `require("rex_agents").setup(…)` block to `~/.config/rex/init.lua` and reloads Rex config.
    - Backfills any currently open Claude Code / Antigravity panes so they're tracked immediately.
    - Installs and starts the `local.rex-agents` LaunchAgent watcher.
 
-To upgrade later:
+Auto-updates are **enabled by default** (checked hourly in the background watcher; opt out during `setup` or via `auto_update = false` in `~/.config/rex/init.lua`). To update on demand:
 
 ```sh
 rex-agents update
 ```
-
-Or enable automatic background updates across all your Macs right in `~/.config/rex/init.lua` (`auto_update = true`, see below).
 
 ## Shortcuts & Actions
 
@@ -73,10 +71,10 @@ require("rex_agents").setup({
   -- Only removes rows from rex-agents' SQLite index; Claude/Antigravity transcripts on disk are untouched.
   archive_retention_days = 30,
 
-  -- Automatically fast-forward git updates in the background watcher (default: false).
+  -- Automatically fast-forward git updates in the background watcher (default: true; set false to opt out).
   -- Skips safely if you have uncommitted edits, local unpushed commits, or are on another branch.
   -- When new commits land, refreshes hooks/DB, reloads Rex config (if Lua changed), and restarts the watcher.
-  auto_update = false,
+  auto_update = true,
   -- Or customize interval / remote / branch:
   -- auto_update = { enabled = true, interval_hours = 1, remote = "origin", branch = "main" },
 
