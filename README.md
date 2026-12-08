@@ -28,7 +28,7 @@ cd rex-agents
    - Checks your Rex Server API revision.
    - Detects installed harnesses (`Claude Code`, `Antigravity`).
    - Prompts you for any default resume flags per agent (press Enter for none).
-   - Idempotently registers `SessionStart` / `Stop` hooks (`~/.claude/settings.json` and/or `~/.gemini/config/hooks.json`).
+   - Idempotently registers `SessionStart` / `UserPromptSubmit` / `Stop` (Claude Code) and `SessionStart` / `PreInvocation` / `Stop` (Antigravity) hooks so prompts are captured before a turn even finishes.
    - Asks before appending a marked `require("rex_agents").setup(…)` block to `~/.config/rex/init.lua` and reloads Rex config.
    - Backfills any currently open Claude Code / Antigravity panes so they're tracked immediately.
    - Installs and starts the `local.rex-agents` LaunchAgent watcher.

@@ -1,5 +1,6 @@
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 import tempfile
@@ -20,6 +21,16 @@ def load_module():
 
 
 mod = load_module()
+
+
+def _read_json(path):
+    with open(path) as f:
+        return json.load(f)
+
+
+def _read_text(path):
+    with open(path) as f:
+        return f.read()
 
 
 class IsolatedStateTestCase(unittest.TestCase):
@@ -71,25 +82,61 @@ class LabelTests(unittest.TestCase):
         self.assertIsNone(mod.reopen_tab_label(r))
 
 
-class TranscriptTests(unittest.TestCase):
-    def test_claude_skips_meta_and_injected_xml(self):
+class TranscriptAndPreviewTests(IsolatedStateTestCase):
+    def test_claude_skips_compaction_meta_and_extracts_ai_title_and_first_prompt(self):
         with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False) as f:
             lines = [
-                {"type": "user", "message": {"content": "Fix the login redirect bug"}},
+                {"type": "user", "message": {"content": "Refactor billing webhooks for idempotency"}},
+                {"type": "assistant", "message": {"content": [{"type": "text", "text": "Starting refactor."}]}},
+                {"type": "ai-title", "aiTitle": "Billing webhook idempotency"},
+                {
+                    "type": "user",
+                    "isCompactSummary": True,
+                    "isVisibleInTranscriptOnly": True,
+                    "message": {"content": "This session is being continued from a previous conversation that ran out of context."},
+                },
                 {"type": "user", "isMeta": True, "message": {"content": "meta message"}},
                 {"type": "user", "message": {"content": "<system-reminder>internal</system-reminder>"}},
-                {"type": "assistant", "message": {"content": [{"type": "text", "text": "Fixed the redirect."}]}},
+                {"type": "user", "message": {"content": "yes"}},
+                {"type": "assistant", "message": {"content": [{"type": "text", "text": "Done!"}]}},
             ]
             for entry in lines:
                 f.write(json.dumps(entry) + "\n")
             path = f.name
 
         try:
-            user, assistant = mod.last_messages(mod.ClaudeHarness, path)
-            self.assertEqual(user, "Fix the login redirect bug")
-            self.assertEqual(assistant, "Fixed the redirect.")
+            first, last, asst, title = mod.transcript_summary(mod.ClaudeHarness, path)
+            self.assertEqual(first, "Refactor billing webhooks for idempotency")
+            self.assertEqual(last, "yes")
+            self.assertEqual(asst, "Done!")
+            self.assertEqual(title, "Billing webhook idempotency")
+
+            # Preview prefers ai-title over trivial "yes"
+            row = {
+                "last_user_message": last,
+                "first_user_message": first,
+                "session_title": title,
+                "cwd": "/tmp/app",
+                "agent_session_id": "abcd1234",
+            }
+            self.assertEqual(mod.preview_prompt(row), "Billing webhook idempotency")
+            self.assertEqual(mod.unnamed_title(row), "Billing webhook idempotency")
+
+            # Without ai-title, falls back to first_user_message over trivial "yes"
+            row["session_title"] = None
+            self.assertEqual(mod.preview_prompt(row), "Refactor billing webhooks for idempotency")
         finally:
             os.unlink(path)
+
+    def test_preview_skips_legacy_compaction_text_in_db(self):
+        row = {
+            "last_user_message": "This session is being continued from a previous conversation that ran out of context.",
+            "first_user_message": "Build the new campaign dashboard",
+            "session_title": None,
+            "cwd": "/tmp/app",
+            "agent_session_id": "abcd1234",
+        }
+        self.assertEqual(mod.preview_prompt(row), "Build the new campaign dashboard")
 
     def test_antigravity_extracts_user_request_and_ignores_subagents(self):
         with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False) as f:
@@ -106,11 +153,41 @@ class TranscriptTests(unittest.TestCase):
             path = f.name
 
         try:
-            user, assistant = mod.last_messages(mod.AntigravityHarness, path)
-            self.assertEqual(user, "Add batched lsof")
+            first, last, assistant, title = mod.transcript_summary(mod.AntigravityHarness, path)
+            self.assertEqual(first, "Add batched lsof")
+            self.assertEqual(last, "Add batched lsof")
             self.assertEqual(assistant, "Batched lsof is done.")
+            self.assertIsNone(title)
         finally:
             os.unlink(path)
+
+    def test_pre_turn_prompt_hooks_capture_first_and_last_prompt(self):
+        now = time.time()
+        with mod.connect() as db:
+            db.execute(
+                """INSERT INTO agents (agent_session_id, harness, rex_session_id, rex_session_label,
+                   window_id, window_label, block_id, block_label, cwd, started_at, updated_at)
+                   VALUES ('c-1', 'claude', 's:1', 'work', 'w:1', 'tab', 'b:1', 'shell', '/tmp', ?, ?),
+                          ('a-1', 'antigravity', 's:1', 'work', 'w:2', 'tab2', 'b:2', 'shell', '/tmp', ?, ?)""",
+                (now, now, now, now),
+            )
+
+        with mock.patch.object(mod.sys, "stdin", io.StringIO(json.dumps({"session_id": "c-1", "prompt": "Initial task"}))):
+            mod.cmd_prompt("claude")
+        with mock.patch.object(mod.sys, "stdin", io.StringIO(json.dumps({"session_id": "c-1", "prompt": "yes"}))):
+            mod.cmd_prompt("claude")
+
+        with mock.patch.object(
+            mod.sys, "stdin", io.StringIO(json.dumps({"conversationId": "a-1", "lastUserInput": "Investigate slow query"}))
+        ), mock.patch.object(mod.sys, "stdout", new_callable=io.StringIO) as agy_out:
+            mod.cmd_prompt("antigravity")
+        self.assertEqual(agy_out.getvalue().strip(), "{}")
+
+        with mod.connect() as db:
+            c_row = db.execute("SELECT first_user_message, last_user_message FROM agents WHERE agent_session_id='c-1'").fetchone()
+            a_row = db.execute("SELECT first_user_message, last_user_message FROM agents WHERE agent_session_id='a-1'").fetchone()
+        self.assertEqual(c_row, ("Initial task", "yes"))
+        self.assertEqual(a_row, ("Investigate slow query", "Investigate slow query"))
 
 
 class BatchLsofAndInspectTests(unittest.TestCase):
@@ -149,7 +226,6 @@ class BatchLsofAndInspectTests(unittest.TestCase):
         ) as mock_run:
             res = mod.inspect_live_blocks({"b1": "s1", "b2": "s1", "b3": "s1", "b4": "s1"})
 
-        # Only ONE batched lsof call for both Antigravity PIDs.
         self.assertEqual(mock_run.call_count, 1)
         cmd = mock_run.call_args[0][0]
         self.assertIn("-Fn", cmd)
@@ -170,18 +246,20 @@ class HookAndInitLuaTests(IsolatedStateTestCase):
         with mock.patch.object(mod.ClaudeHarness, "settings_path", settings):
             self.assertFalse(mod.ClaudeHarness.hooks_installed())
             mod.ClaudeHarness.install_hooks("/usr/local/bin/rex-agents")
-            mod.ClaudeHarness.install_hooks("/usr/local/bin/rex-agents")  # Idempotent
+            mod.ClaudeHarness.install_hooks("/usr/local/bin/rex-agents")
             self.assertTrue(mod.ClaudeHarness.hooks_installed())
 
-            data = json.load(open(settings))
-            self.assertEqual(len(data["hooks"]["SessionStart"]), 2)  # other + ours
+            data = _read_json(settings)
+            self.assertEqual(len(data["hooks"]["SessionStart"]), 2)
+            self.assertEqual(len(data["hooks"]["UserPromptSubmit"]), 1)
             self.assertEqual(len(data["hooks"]["Stop"]), 1)
 
             self.assertTrue(mod.ClaudeHarness.uninstall_hooks())
             self.assertFalse(mod.ClaudeHarness.hooks_installed())
-            after = json.load(open(settings))
+            after = _read_json(settings)
             self.assertEqual(len(after["hooks"]["SessionStart"]), 1)
             self.assertEqual(after["hooks"]["SessionStart"][0]["hooks"][0]["command"], "echo other")
+            self.assertEqual(after["hooks"]["UserPromptSubmit"], [])
 
     def test_antigravity_hooks_idempotent_install_and_clean_uninstall(self):
         hooks_path = os.path.join(self.tmp.name, "agy_hooks.json")
@@ -193,10 +271,11 @@ class HookAndInitLuaTests(IsolatedStateTestCase):
             mod.AntigravityHarness.install_hooks("/usr/local/bin/rex-agents")
             mod.AntigravityHarness.install_hooks("/usr/local/bin/rex-agents")
             self.assertTrue(mod.AntigravityHarness.hooks_installed())
+            self.assertIn("PreInvocation", _read_json(hooks_path)["rex-agents"])
 
             self.assertTrue(mod.AntigravityHarness.uninstall_hooks())
             self.assertFalse(mod.AntigravityHarness.hooks_installed())
-            after = json.load(open(hooks_path))
+            after = _read_json(hooks_path)
             self.assertIn("other-plugin", after)
             self.assertNotIn("rex-agents", after)
 
@@ -206,24 +285,23 @@ class HookAndInitLuaTests(IsolatedStateTestCase):
 
         block1 = mod._render_init_block({"claude": ["--dangerously-skip-permissions"]})
         self.assertTrue(mod._update_init_lua(block1, auto_yes=True))
-        text = open(mod.REX_INIT_LUA).read()
+        text = _read_text(mod.REX_INIT_LUA)
         self.assertIn('rex.bind("f1", "session.switch")', text)
         self.assertIn("--dangerously-skip-permissions", text)
 
         block2 = mod._render_init_block({"claude": []})
         self.assertTrue(mod._update_init_lua(block2, auto_yes=True))
-        text2 = open(mod.REX_INIT_LUA).read()
+        text2 = _read_text(mod.REX_INIT_LUA)
         self.assertNotIn("--dangerously-skip-permissions", text2)
         self.assertEqual(text2.count(mod.INIT_START_MARKER), 1)
 
         self.assertTrue(mod._remove_init_block())
-        self.assertEqual(open(mod.REX_INIT_LUA).read(), 'rex.bind("f1", "session.switch")\n')
+        self.assertEqual(_read_text(mod.REX_INIT_LUA), 'rex.bind("f1", "session.switch")\n')
 
-        # Custom require outside markers is never modified.
         with open(mod.REX_INIT_LUA, "w") as f:
             f.write('require("rex_agents").setup({ keys = { resume = "cmd+r" } })\n')
         self.assertFalse(mod._update_init_lua(block1, auto_yes=True))
-        self.assertNotIn(mod.INIT_START_MARKER, open(mod.REX_INIT_LUA).read())
+        self.assertNotIn(mod.INIT_START_MARKER, _read_text(mod.REX_INIT_LUA))
 
 
 class LifecycleAndRetentionTests(IsolatedStateTestCase):
@@ -246,13 +324,12 @@ class LifecycleAndRetentionTests(IsolatedStateTestCase):
         self._insert("empty-2d", closed_at=now - 2 * 86400, archived_at=None, user_msg=None)
 
         removed = mod.prune_archived(30)
-        self.assertEqual(removed, 2)  # archived-45d + empty-2d
+        self.assertEqual(removed, 2)
 
         with mod.connect() as db:
             remaining = {r[0] for r in db.execute("SELECT agent_session_id FROM agents").fetchall()}
         self.assertEqual(remaining, {"closed-45d", "archived-5d"})
 
-        # Default picker shows closed-45d only; --archived shows archived-5d only.
         with mock.patch.object(mod, "detached_picker_items", return_value=[]):
             resume_ids = [i["id"] for i in mod.picker_items(mode="resume")]
             archived_ids = [i["id"] for i in mod.picker_items(mode="archived")]

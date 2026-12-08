@@ -3,7 +3,8 @@
 
 Commands:
   record <harness>   SessionStart hook. Reads JSON on stdin and records the session.
-  turn <harness>     Stop hook. Saves the last user and assistant message from the transcript.
+  prompt <harness>   UserPromptSubmit / PreInvocation hook. Captures the user prompt before the turn finishes.
+  turn <harness>     Stop hook. Saves the last user/assistant messages and title from the transcript.
   watch              Follows `rex events --all` for renames, closes, status, and process changes.
   reconcile          Syncs SQLite rows with live Rex windows, detached blocks, and running agents.
   backfill           Scans all currently open/background Rex panes and records any live agents into SQLite.
@@ -78,8 +79,10 @@ CREATE TABLE IF NOT EXISTS agents (
   started_at REAL NOT NULL,
   updated_at REAL NOT NULL,
   closed_at REAL,
+  first_user_message TEXT,
   last_user_message TEXT,
   last_assistant_message TEXT,
+  session_title TEXT,
   status TEXT,
   status_kind TEXT,
   status_msg TEXT,
@@ -92,14 +95,23 @@ CREATE INDEX IF NOT EXISTS agents_block ON agents (block_id);
 """
 
 MIGRATION_COLUMNS = {
+    "first_user_message": "TEXT",
     "last_user_message": "TEXT",
     "last_assistant_message": "TEXT",
+    "session_title": "TEXT",
     "status": "TEXT",
     "status_kind": "TEXT",
     "status_msg": "TEXT",
     "status_at": "REAL",
     "block_label": "TEXT",
     "archived_at": "REAL",
+}
+
+COMPACTION_PREFIX = "This session is being continued from a previous conversation"
+TRIVIAL_REPLIES = {
+    "y", "n", "yes", "no", "ok", "okay", "okk", "yep", "yeah", "yup", "nope",
+    "sure", "continue", "go", "go ahead", "do it", "sounds good", "looks good",
+    "lgtm", "thanks", "thank you", "ty", "nice", "great", "sweet", "cool",
 }
 
 
@@ -166,18 +178,40 @@ class ClaudeHarness:
         }
 
     @classmethod
+    def parse_prompt(cls, payload):
+        text = (payload.get("prompt") or "").strip()
+        if not text or text.startswith(("<", COMPACTION_PREFIX)):
+            return payload.get("session_id"), None
+        return payload.get("session_id"), text
+
+    @classmethod
     def parse_turn(cls, payload):
         return payload.get("session_id"), payload.get("transcript_path")
 
     @classmethod
     def parse_transcript_entry(cls, entry):
         role = entry.get("type")
+        if role == "ai-title" and entry.get("aiTitle"):
+            return "title", str(entry["aiTitle"]).strip()
+        if role == "custom-title" and entry.get("customTitle"):
+            return "title", str(entry["customTitle"]).strip()
+        if role == "last-prompt" and entry.get("lastPrompt"):
+            lp = str(entry["lastPrompt"]).strip()
+            if lp and not lp.startswith(("<", COMPACTION_PREFIX)):
+                return "last_prompt_fallback", lp
+
         text = _claude_text(entry.get("message", {}).get("content", ""))
-        injected = text.lstrip().startswith(("<task-notification", "<system-reminder", "<command-"))
-        if role == "user" and not entry.get("isMeta") and not injected and text.strip():
-            return "user", text
+        stripped = text.lstrip()
+        injected = stripped.startswith(("<task-notification", "<system-reminder", "<command-", "<local-command-"))
+        compacted = (
+            entry.get("isCompactSummary")
+            or entry.get("isVisibleInTranscriptOnly")
+            or stripped.startswith(COMPACTION_PREFIX)
+        )
+        if role == "user" and not entry.get("isMeta") and not injected and not compacted and text.strip():
+            return "user", text.strip()
         if role == "assistant" and text.strip():
-            return "assistant", text
+            return "assistant", text.strip()
         return None, None
 
     @classmethod
@@ -200,7 +234,8 @@ class ClaudeHarness:
             if not os.path.exists(path):
                 continue
             try:
-                data, _ = json.JSONDecoder().raw_decode(open(path).read().lstrip())
+                with open(path) as f:
+                    data, _ = json.JSONDecoder().raw_decode(f.read().lstrip())
                 if data.get("sessionId"):
                     found[pid] = data["sessionId"]
             except (OSError, ValueError):
@@ -220,7 +255,7 @@ class ClaudeHarness:
             return False
         for h in hooks:
             cmd = h.get("command", "") if isinstance(h, dict) else ""
-            if "rex-agents record claude" in cmd or "rex-agents turn claude" in cmd:
+            if any(f"rex-agents {sub} claude" in cmd for sub in ("record", "prompt", "turn")):
                 return True
         return False
 
@@ -229,13 +264,15 @@ class ClaudeHarness:
         if not os.path.isfile(cls.settings_path):
             return False
         try:
-            data = json.load(open(cls.settings_path))
+            with open(cls.settings_path) as f:
+                data = json.load(f)
         except (OSError, ValueError):
             return False
         hooks = data.get("hooks") or {}
-        has_start = any(cls._is_our_hook(g) for g in hooks.get("SessionStart", []))
-        has_stop = any(cls._is_our_hook(g) for g in hooks.get("Stop", []))
-        return has_start and has_stop
+        return all(
+            any(cls._is_our_hook(g) for g in hooks.get(ev, []))
+            for ev in ("SessionStart", "UserPromptSubmit", "Stop")
+        )
 
     @classmethod
     def install_hooks(cls, cli_path):
@@ -246,7 +283,11 @@ class ClaudeHarness:
                 data = json.load(f)
 
         hooks = data.setdefault("hooks", {})
-        for event, subcmd in (("SessionStart", "record claude"), ("Stop", "turn claude")):
+        for event, subcmd in (
+            ("SessionStart", "record claude"),
+            ("UserPromptSubmit", "prompt claude"),
+            ("Stop", "turn claude"),
+        ):
             entries = [g for g in hooks.get(event, []) if not cls._is_our_hook(g)]
             entries.append({"hooks": [{"type": "command", "command": f"{shlex.quote(cli_path)} {subcmd}", "timeout": 10}]})
             hooks[event] = entries
@@ -265,7 +306,7 @@ class ClaudeHarness:
         if not isinstance(hooks, dict):
             return False
         changed = False
-        for event in ("SessionStart", "Stop"):
+        for event in ("SessionStart", "UserPromptSubmit", "Stop"):
             before = hooks.get(event, [])
             after = [g for g in before if not cls._is_our_hook(g)]
             if len(after) != len(before):
@@ -302,6 +343,14 @@ class AntigravityHarness:
             "agent_type": payload.get("agent_type"),
             "source": payload.get("source"),
         }
+
+    @classmethod
+    def parse_prompt(cls, payload):
+        print("{}")
+        text = (payload.get("lastUserInput") or "").strip()
+        if not text:
+            return payload.get("conversationId"), None
+        return payload.get("conversationId"), text
 
     @classmethod
     def parse_turn(cls, payload):
@@ -368,10 +417,12 @@ class AntigravityHarness:
         if not os.path.isfile(cls.hooks_path):
             return False
         try:
-            data = json.load(open(cls.hooks_path))
+            with open(cls.hooks_path) as f:
+                data = json.load(f)
         except (OSError, ValueError):
             return False
-        return cls.hook_key in data
+        entry = data.get(cls.hook_key)
+        return isinstance(entry, dict) and all(ev in entry for ev in ("SessionStart", "PreInvocation", "Stop"))
 
     @classmethod
     def install_hooks(cls, cli_path):
@@ -383,6 +434,7 @@ class AntigravityHarness:
 
         data[cls.hook_key] = {
             "SessionStart": [{"type": "command", "command": f"{shlex.quote(cli_path)} record antigravity", "timeout": 10}],
+            "PreInvocation": [{"type": "command", "command": f"{shlex.quote(cli_path)} prompt antigravity", "timeout": 10}],
             "Stop": [{"type": "command", "command": f"{shlex.quote(cli_path)} turn antigravity", "timeout": 10}],
         }
 
@@ -489,6 +541,13 @@ def cmd_record(harness_name):
         db.execute(sql, row)
 
 
+def _head_lines(path, size=131_072):
+    with open(path, "rb") as f:
+        data = f.read(size).decode("utf-8", "replace")
+    lines = data.splitlines()
+    return lines[:-1] if os.path.getsize(path) > size and lines else lines
+
+
 def _tail_lines(path, size=512_000):
     with open(path, "rb") as f:
         f.seek(0, os.SEEK_END)
@@ -499,8 +558,23 @@ def _tail_lines(path, size=512_000):
     return lines[1:] if end > size else lines
 
 
+def _scan_head_first_user(harness, path):
+    for size in (131_072, 1_048_576):
+        for line in _head_lines(path, size):
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue
+            kind, text = harness.parse_transcript_entry(entry)
+            if kind == "user" and text:
+                return text[:500]
+        if os.path.getsize(path) <= size:
+            break
+    return None
+
+
 def _scan_tail(harness, path, size):
-    user = assistant = None
+    user = user_fallback = assistant = title = None
     for line in reversed(_tail_lines(path, size)):
         try:
             entry = json.loads(line)
@@ -510,21 +584,59 @@ def _scan_tail(harness, path, size):
         kind, text = harness.parse_transcript_entry(entry)
         if kind == "user" and not user:
             user = text
+        elif kind == "last_prompt_fallback" and not user_fallback:
+            user_fallback = text
         elif kind == "assistant" and not assistant:
             assistant = text
+        elif kind == "title" and not title:
+            title = text
 
-        if user and assistant:
+        if user and assistant and title:
             break
 
-    return (user or "")[:500] or None, (assistant or "")[:500] or None
+    final_user = user or user_fallback
+    return (
+        (final_user or "")[:500] or None,
+        (assistant or "")[:500] or None,
+        (title or "")[:200] or None,
+    )
+
+
+def transcript_summary(harness, path, need_first=True):
+    user = assistant = title = None
+    for size in (512_000, 4_000_000, 32_000_000):
+        user, assistant, title = _scan_tail(harness, path, size)
+        if user or os.path.getsize(path) <= size:
+            break
+
+    first_user = _scan_head_first_user(harness, path) if need_first else None
+    return first_user or user, user, assistant, title
 
 
 def last_messages(harness, path):
-    for size in (512_000, 4_000_000, 32_000_000):
-        user, assistant = _scan_tail(harness, path, size)
-        if user or os.path.getsize(path) <= size:
-            break
+    _first, user, assistant, _title = transcript_summary(harness, path, need_first=False)
     return user, assistant
+
+
+def cmd_prompt(harness_name):
+    harness = HARNESSES.get(harness_name)
+    if not harness:
+        return
+
+    payload = json.load(sys.stdin)
+    session_id, text = harness.parse_prompt(payload)
+    if not (session_id and text):
+        return
+
+    snippet = text[:500]
+    sql = """UPDATE agents
+             SET first_user_message = COALESCE(first_user_message, ?),
+                 last_user_message = ?,
+                 updated_at = ?
+             WHERE agent_session_id = ?"""
+
+    with connect() as db:
+        db.execute(sql, (snippet, snippet, time.time(), session_id))
 
 
 def cmd_turn(harness_name):
@@ -537,13 +649,20 @@ def cmd_turn(harness_name):
     if not (session_id and path and os.path.isfile(path)):
         return
 
-    user, assistant = last_messages(harness, path)
-    sql = """UPDATE agents SET last_user_message = COALESCE(?, last_user_message),
-             last_assistant_message = COALESCE(?, last_assistant_message), updated_at = ?
-             WHERE agent_session_id = ?"""
-
     with connect() as db:
-        db.execute(sql, (user, assistant, time.time(), session_id))
+        existing = db.execute("SELECT first_user_message FROM agents WHERE agent_session_id = ?", (session_id,)).fetchone()
+        need_first = not (existing and existing[0])
+        first_user, user, assistant, title = transcript_summary(harness, path, need_first=need_first)
+        db.execute(
+            """UPDATE agents
+               SET first_user_message = COALESCE(first_user_message, ?),
+                   last_user_message = COALESCE(?, last_user_message),
+                   last_assistant_message = COALESCE(?, last_assistant_message),
+                   session_title = COALESCE(?, session_title),
+                   updated_at = ?
+               WHERE agent_session_id = ?""",
+            (first_user, user, assistant, title, time.time(), session_id),
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -676,10 +795,10 @@ def backfill():
                 wid, wlabel, blabel = meta
 
             tpath = harness.find_transcript(agent_sid, cwd)
-            user_msg = asst_msg = None
+            first_user = user_msg = asst_msg = title = None
             if tpath:
                 try:
-                    user_msg, asst_msg = last_messages(harness, tpath)
+                    first_user, user_msg, asst_msg, title = transcript_summary(harness, tpath, need_first=True)
                 except OSError:
                     pass
 
@@ -698,8 +817,10 @@ def backfill():
                 "source": "backfill",
                 "started_at": mtime,
                 "updated_at": mtime,
+                "first_user_message": first_user,
                 "last_user_message": user_msg,
                 "last_assistant_message": asst_msg,
+                "session_title": title,
             }
 
             db.execute(
@@ -708,12 +829,12 @@ def backfill():
                     agent_session_id, harness, rex_session_id, rex_session_label,
                     window_id, window_label, block_id, block_label, cwd, source,
                     started_at, updated_at, closed_at, archived_at,
-                    last_user_message, last_assistant_message
+                    first_user_message, last_user_message, last_assistant_message, session_title
                 ) VALUES (
                     :agent_session_id, :harness, :rex_session_id, :rex_session_label,
                     :window_id, :window_label, :block_id, :block_label, :cwd, :source,
                     :started_at, :updated_at, NULL, NULL,
-                    :last_user_message, :last_assistant_message
+                    :first_user_message, :last_user_message, :last_assistant_message, :session_title
                 )
                 ON CONFLICT (agent_session_id) DO UPDATE SET
                     rex_session_id = excluded.rex_session_id,
@@ -726,8 +847,10 @@ def backfill():
                     updated_at = MAX(agents.updated_at, excluded.updated_at),
                     closed_at = NULL,
                     archived_at = NULL,
+                    first_user_message = COALESCE(agents.first_user_message, excluded.first_user_message),
                     last_user_message = COALESCE(excluded.last_user_message, agents.last_user_message),
-                    last_assistant_message = COALESCE(excluded.last_assistant_message, agents.last_assistant_message)
+                    last_assistant_message = COALESCE(excluded.last_assistant_message, agents.last_assistant_message),
+                    session_title = COALESCE(excluded.session_title, agents.session_title)
                 """,
                 row,
             )
@@ -737,7 +860,46 @@ def backfill():
             else:
                 inserted += 1
 
+        _refresh_incomplete_rows(db)
+
     return inserted + updated, inserted, updated
+
+
+def _refresh_incomplete_rows(db):
+    rows = db.execute(
+        """SELECT agent_session_id, harness, cwd, first_user_message, last_user_message, session_title
+           FROM agents
+           WHERE archived_at IS NULL
+             AND (first_user_message IS NULL
+                  OR last_user_message IS NULL
+                  OR last_user_message LIKE ?)""",
+        (f"{COMPACTION_PREFIX}%",),
+    ).fetchall()
+    refreshed = 0
+    for sid, hname, cwd, first_msg, last_msg, title in rows:
+        harness = HARNESSES.get(hname)
+        if not harness:
+            continue
+        tpath = harness.find_transcript(sid, cwd)
+        if not tpath:
+            continue
+        try:
+            f_u, l_u, l_a, t_title = transcript_summary(harness, tpath, need_first=not first_msg)
+        except OSError:
+            continue
+        new_last = l_u if (not last_msg or last_msg.startswith(COMPACTION_PREFIX)) else last_msg
+        if (f_u and not first_msg) or (new_last != last_msg) or (t_title and not title):
+            db.execute(
+                """UPDATE agents
+                   SET first_user_message = COALESCE(first_user_message, ?),
+                       last_user_message = ?,
+                       last_assistant_message = COALESCE(last_assistant_message, ?),
+                       session_title = COALESCE(session_title, ?)
+                   WHERE agent_session_id = ?""",
+                (f_u, new_last, l_a, t_title, sid),
+            )
+            refreshed += 1
+    return refreshed
 
 
 def cmd_backfill():
@@ -951,7 +1113,7 @@ def prune_archived(days):
         cur = db.execute(
             """DELETE FROM agents
                WHERE (archived_at IS NOT NULL AND archived_at < ?)
-                  OR (last_user_message IS NULL AND closed_at IS NOT NULL AND closed_at < ?)""",
+                  OR (last_user_message IS NULL AND first_user_message IS NULL AND closed_at IS NOT NULL AND closed_at < ?)""",
             (cutoff, empty_cutoff),
         )
         return cur.rowcount
@@ -961,11 +1123,14 @@ def query_rows(query=None, show_all=False, closed_only=False, archived_only=Fals
     where, args = [], []
 
     if query:
-        where.append("(window_label LIKE ? OR block_label LIKE ? OR agent_session_id LIKE ? OR cwd LIKE ? OR last_user_message LIKE ?)")
-        args = [f"%{query}%"] * 5
+        where.append(
+            "(window_label LIKE ? OR block_label LIKE ? OR agent_session_id LIKE ? OR cwd LIKE ? "
+            "OR last_user_message LIKE ? OR first_user_message LIKE ? OR session_title LIKE ?)"
+        )
+        args = [f"%{query}%"] * 7
 
     if not show_all:
-        where.append("last_user_message IS NOT NULL")
+        where.append("(last_user_message IS NOT NULL OR first_user_message IS NOT NULL)")
 
     if archived_only:
         where.append("archived_at IS NOT NULL")
@@ -1020,9 +1185,49 @@ def reopen_tab_label(r):
     return _custom_block_label(r) or _custom_window_label(r)
 
 
+def _line1(text):
+    lines = (text or "").strip().splitlines()
+    return lines[0].strip() if lines else ""
+
+
+def _is_low_signal(text):
+    s = _line1(text)
+    if not s or s.startswith(COMPACTION_PREFIX):
+        return True
+    normalized = s.lower().rstrip(".!?")
+    return normalized in TRIVIAL_REPLIES
+
+
+def preview_prompt(r):
+    """Pick the most informative preview line, avoiding compaction walls and 1-word replies."""
+    last = _line1(r["last_user_message"])
+    first = _line1(r["first_user_message"]) if "first_user_message" in r.keys() else ""
+    title = _line1(r["session_title"]) if "session_title" in r.keys() else ""
+
+    if last and not _is_low_signal(last):
+        return last
+    if title:
+        return title
+    if first and not first.startswith(COMPACTION_PREFIX):
+        return first
+    if last and not last.startswith(COMPACTION_PREFIX):
+        return last
+    return ""
+
+
+def unnamed_title(r):
+    """Best title when neither tab nor block was custom-labeled."""
+    title = _line1(r["session_title"]) if "session_title" in r.keys() else ""
+    if title:
+        return title[:72]
+    p = preview_prompt(r)
+    if p:
+        return p[:72]
+    return os.path.basename(r["cwd"] or "") or r["agent_session_id"][:8]
+
+
 def _first_line(r):
-    lines = (r["last_user_message"] or "").strip().splitlines()
-    return lines[0] if lines else ""
+    return preview_prompt(r)
 
 
 def _safe_cwd(path):
@@ -1084,15 +1289,17 @@ def detached_picker_items():
             if row:
                 label = display_label(row) or custom_blabel
                 tab_label = reopen_tab_label(row) or custom_blabel
-                prompt = _first_line(row)
+                prompt = preview_prompt(row)
                 meta = f'{row["harness"]} · {slabel}'
                 if label:
                     title = label
                     subtitle = f"{meta} — {prompt[:160]}" if prompt else meta
                 else:
-                    title = (prompt[:72] if prompt else "") or os.path.basename(row["cwd"] or "") or block_id[-8:]
+                    title = unnamed_title(row) or block_id[-8:]
                     cwd_text = _short_cwd(fg_cwd or row["cwd"])
-                    subtitle = f"{meta} · {cwd_text}" if cwd_text else meta
+                    extra = prompt[:120] if prompt and prompt != title else ""
+                    parts = [p for p in (meta, extra, cwd_text) if p]
+                    subtitle = " · ".join(parts)
             else:
                 cwd_text = _short_cwd(fg_cwd)
                 title = custom_blabel or fg_name or os.path.basename(fg_cwd or "") or block_id[-8:]
@@ -1135,7 +1342,7 @@ def picker_items(mode="resume", archive_retention_days=None):
     for r in query_rows(None, False, closed_only=not archived, archived_only=archived)[:200]:
         label = display_label(r)
         tab_label = reopen_tab_label(r)
-        prompt = _first_line(r)
+        prompt = preview_prompt(r)
         session_label = r["rex_session_label"] or "?"
         meta = f'{r["harness"]} · {session_label}'
 
@@ -1143,9 +1350,11 @@ def picker_items(mode="resume", archive_retention_days=None):
             title = label
             subtitle = f"{meta} — {prompt[:160]}" if prompt else meta
         else:
-            title = (prompt[:72] if prompt else "") or os.path.basename(r["cwd"] or "") or r["agent_session_id"][:8]
+            title = unnamed_title(r)
             cwd_text = _short_cwd(r["cwd"])
-            subtitle = f"{meta} · {cwd_text}" if cwd_text else meta
+            extra = prompt[:120] if prompt and prompt != title else ""
+            parts = [p for p in (meta, extra, cwd_text) if p]
+            subtitle = " · ".join(parts)
 
         ts = r["archived_at"] if archived else (r["closed_at"] or r["updated_at"])
         items.append({
@@ -1332,7 +1541,10 @@ def _render_init_block(agent_flags):
 
 
 def _update_init_lua(block, auto_yes=False, no_edit=False):
-    existing = open(REX_INIT_LUA).read() if os.path.isfile(REX_INIT_LUA) else ""
+    existing = ""
+    if os.path.isfile(REX_INIT_LUA):
+        with open(REX_INIT_LUA) as f:
+            existing = f.read()
     has_markers = INIT_START_MARKER in existing and INIT_END_MARKER in existing
     has_custom_require = not has_markers and bool(re.search(r"""require\s*\(?\s*['"]rex_agents['"]""", existing))
 
@@ -1376,7 +1588,8 @@ def _update_init_lua(block, auto_yes=False, no_edit=False):
 def _remove_init_block():
     if not os.path.isfile(REX_INIT_LUA):
         return False
-    existing = open(REX_INIT_LUA).read()
+    with open(REX_INIT_LUA) as f:
+        existing = f.read()
     if INIT_START_MARKER not in existing or INIT_END_MARKER not in existing:
         return False
     pattern = re.compile(r"\n?" + re.escape(INIT_START_MARKER) + r".*?" + re.escape(INIT_END_MARKER) + r"\n?", re.DOTALL)
@@ -1576,6 +1789,9 @@ def build_parser():
     p_rec = sub.add_parser("record")
     p_rec.add_argument("harness")
 
+    p_prompt = sub.add_parser("prompt")
+    p_prompt.add_argument("harness")
+
     p_turn = sub.add_parser("turn")
     p_turn.add_argument("harness")
 
@@ -1627,9 +1843,9 @@ def main():
     parser = build_parser()
     args = parser.parse_args()
 
-    if args.cmd in ("record", "turn"):
+    if args.cmd in ("record", "prompt", "turn"):
         try:
-            {"record": cmd_record, "turn": cmd_turn}[args.cmd](args.harness)
+            {"record": cmd_record, "prompt": cmd_prompt, "turn": cmd_turn}[args.cmd](args.harness)
         except Exception as error:
             print(f"rex-agents: {error}", file=sys.stderr)
     elif args.cmd == "watch":
