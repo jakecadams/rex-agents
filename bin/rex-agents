@@ -186,20 +186,32 @@ class ClaudeHarness:
         return matches[0] if matches else None
 
     @classmethod
-    def detect_live_session(cls, fg):
+    def matches_fg(cls, fg):
         pid = fg.get("pid")
         argv0 = os.path.basename((fg.get("argv0") or "").lstrip("-"))
         invoked = fg.get("invoked_path") or ""
-        if not pid or ("claude" not in argv0 and "claude" not in invoked):
+        return bool(pid and ("claude" in argv0 or "claude" in invoked))
+
+    @classmethod
+    def detect_live_sessions_batch(cls, pids):
+        found = {}
+        for pid in pids:
+            path = os.path.expanduser(f"~/.claude/sessions/{pid}.json")
+            if not os.path.exists(path):
+                continue
+            try:
+                data, _ = json.JSONDecoder().raw_decode(open(path).read().lstrip())
+                if data.get("sessionId"):
+                    found[pid] = data["sessionId"]
+            except (OSError, ValueError):
+                pass
+        return found
+
+    @classmethod
+    def detect_live_session(cls, fg):
+        if not cls.matches_fg(fg):
             return None
-        path = os.path.expanduser(f"~/.claude/sessions/{pid}.json")
-        if not os.path.exists(path):
-            return ""  # Running claude still starting up
-        try:
-            data, _ = json.JSONDecoder().raw_decode(open(path).read().lstrip())
-            return data.get("sessionId") or ""
-        except (OSError, ValueError):
-            return ""
+        return cls.detect_live_sessions_batch([fg["pid"]]).get(fg["pid"], "")
 
     @classmethod
     def _is_our_hook(cls, group):
@@ -311,20 +323,45 @@ class AntigravityHarness:
         return path if os.path.isfile(path) else None
 
     @classmethod
-    def detect_live_session(cls, fg):
+    def matches_fg(cls, fg):
         pid = fg.get("pid")
         name = (fg.get("name") or "").lstrip("-")
         argv0 = os.path.basename((fg.get("argv0") or "").lstrip("-"))
-        if not pid or ("antigravity" not in name and "antigravity" not in argv0):
-            return None
+        return bool(pid and ("antigravity" in name or "antigravity" in argv0))
+
+    @staticmethod
+    def _parse_lsof_presence(output):
+        found = {}
+        current_pid = None
+        for line in output.splitlines():
+            if not line:
+                continue
+            tag, val = line[0], line[1:]
+            if tag == "p":
+                try:
+                    current_pid = int(val)
+                except ValueError:
+                    current_pid = None
+            elif tag == "n" and current_pid is not None and "/presence/" in val and val.endswith(".lock"):
+                found.setdefault(current_pid, os.path.basename(val)[:-5])
+        return found
+
+    @classmethod
+    def detect_live_sessions_batch(cls, pids):
+        if not pids:
+            return {}
+        pid_arg = ",".join(str(p) for p in dict.fromkeys(pids))
         try:
-            out = subprocess.run([find_lsof(), "-p", str(pid)], capture_output=True, text=True, timeout=5).stdout
+            out = subprocess.run([find_lsof(), "-Fn", "-p", pid_arg], capture_output=True, text=True, timeout=5).stdout
         except subprocess.SubprocessError:
-            return ""
-        for line in out.splitlines():
-            if "/presence/" in line and line.endswith(".lock"):
-                return os.path.basename(line.split()[-1])[:-5]
-        return ""
+            return {}
+        return cls._parse_lsof_presence(out)
+
+    @classmethod
+    def detect_live_session(cls, fg):
+        if not cls.matches_fg(fg):
+            return None
+        return cls.detect_live_sessions_batch([fg["pid"]]).get(fg["pid"], "")
 
     @classmethod
     def hooks_installed(cls):
@@ -543,38 +580,53 @@ def _save_status(db, block_id, record):
         db.execute(STATUS_SQL, (record.get("state"), record.get("kind"), record.get("msg"), time.time(), block_id, harness))
 
 
-def inspect_live_block_agent(session_id, block_id):
-    """Inspect a live block's foreground process.
+def inspect_live_blocks(block_sessions):
+    """Inspect foreground processes across many live blocks, batching harness lookups (e.g. a single lsof call).
 
-    Returns (state, harness, agent_session_id, cwd):
-      - ("agent", harness_cls, sid, cwd) when a known harness conversation is live
-      - ("shell", None, None, cwd) when sitting at a bare shell prompt
-      - ("other", None, None, cwd) when running another command or an agent still starting up
+    block_sessions: dict[block_id, session_id]
+    Returns dict[block_id, (state, harness_cls, agent_session_id, cwd)].
     """
-    try:
-        proc = rex_json("block", "call", "-s", session_id, "-b", block_id, "process", "{}", flag=None)
-    except (subprocess.SubprocessError, ValueError):
-        return "other", None, None, None
+    results = {}
+    pending = {}  # harness_name -> list[(block_id, pid, cwd)]
 
-    fg = proc.get("foreground") or {}
-    cwd = fg.get("cwd")
-    name = (fg.get("name") or "").lstrip("-")
-    argv0 = os.path.basename((fg.get("argv0") or "").lstrip("-"))
+    for block_id, session_id in block_sessions.items():
+        try:
+            proc = rex_json("block", "call", "-s", session_id, "-b", block_id, "process", "{}", flag=None)
+        except (subprocess.SubprocessError, ValueError):
+            results[block_id] = ("other", None, None, None)
+            continue
 
-    if name in SHELLS or argv0 in SHELLS:
-        return "shell", None, None, cwd
+        fg = proc.get("foreground") or {}
+        cwd = fg.get("cwd")
+        name = (fg.get("name") or "").lstrip("-")
+        argv0 = os.path.basename((fg.get("argv0") or "").lstrip("-"))
 
-    for harness in HARNESSES.values():
-        detected = harness.detect_live_session(fg)
-        if detected is not None:
-            return ("agent", harness, detected, cwd) if detected else ("other", harness, None, cwd)
+        if name in SHELLS or argv0 in SHELLS:
+            results[block_id] = ("shell", None, None, cwd)
+            continue
 
-    return "other", None, None, cwd
+        matched = None
+        for harness in HARNESSES.values():
+            if harness.matches_fg(fg):
+                matched = harness
+                break
 
+        if matched is not None:
+            pending.setdefault(matched.name, []).append((block_id, fg["pid"], cwd))
+        else:
+            results[block_id] = ("other", None, None, cwd)
 
-def running_agent_in_block(session_id, block_id):
-    state, _harness, agent_sid, _cwd = inspect_live_block_agent(session_id, block_id)
-    return state, agent_sid
+    for hname, entries in pending.items():
+        harness = HARNESSES[hname]
+        by_pid = harness.detect_live_sessions_batch([pid for _, pid, _ in entries])
+        for block_id, pid, cwd in entries:
+            sid = by_pid.get(pid)
+            if sid:
+                results[block_id] = ("agent", harness, sid, cwd)
+            else:
+                results[block_id] = ("other", harness, None, cwd)
+
+    return results
 
 
 def backfill():
@@ -582,108 +634,108 @@ def backfill():
     now = time.time()
     inserted = updated = 0
 
+    candidates = []  # (sid, slabel, block_id, is_detached, meta)
+    block_sessions = {}
+
+    for s in rex_json("session", "ls").get("sessions", []):
+        sid = s["session_id"]
+        view = rex_json("session", "inspect", sid)
+        slabel = view.get("label")
+
+        for w in view.get("windows", []):
+            wid, wlabel = w["window_id"], w.get("label")
+            for b, blabel in _block_labels(w).items():
+                candidates.append((sid, slabel, b, False, (wid, wlabel, blabel)))
+                block_sessions[b] = sid
+
+        try:
+            for b in rex_json("block", "ls", "-s", sid).get("blocks", []):
+                if b.get("placement") == "detached":
+                    candidates.append((sid, slabel, b["block_id"], True, b.get("label")))
+                    block_sessions[b["block_id"]] = sid
+        except (subprocess.SubprocessError, ValueError):
+            pass
+
+    inspected = inspect_live_blocks(block_sessions)
+
     with connect() as db:
-        for s in rex_json("session", "ls").get("sessions", []):
-            sid = s["session_id"]
-            view = rex_json("session", "inspect", sid)
-            slabel = view.get("label")
+        for sid, slabel, block_id, is_detached, meta in candidates:
+            state, harness, agent_sid, cwd = inspected.get(block_id, ("other", None, None, None))
+            if state != "agent" or not (harness and agent_sid):
+                continue
 
-            # Collect placed blocks (block_id -> (window_id, window_label, block_label))
-            placed = {}
-            for w in view.get("windows", []):
-                wid, wlabel = w["window_id"], w.get("label")
-                for b, blabel in _block_labels(w).items():
-                    placed[b] = (wid, wlabel, blabel)
+            existed = db.execute(
+                "SELECT window_id, window_label FROM agents WHERE agent_session_id = ?", (agent_sid,)
+            ).fetchone()
 
-            # Also include live detached background blocks
-            detached = {}
-            try:
-                for b in rex_json("block", "ls", "-s", sid).get("blocks", []):
-                    if b.get("placement") == "detached":
-                        detached[b["block_id"]] = b.get("label")
-            except (subprocess.SubprocessError, ValueError):
-                pass
+            if is_detached:
+                blabel = meta
+                wid = (existed[0] if existed and existed[0] else "")
+                wlabel = (existed[1] if existed and existed[1] else blabel)
+            else:
+                wid, wlabel, blabel = meta
 
-            candidates = [(bid, False, meta) for bid, meta in placed.items()]
-            candidates.extend((bid, True, blabel) for bid, blabel in detached.items())
+            tpath = harness.find_transcript(agent_sid, cwd)
+            user_msg = asst_msg = None
+            if tpath:
+                try:
+                    user_msg, asst_msg = last_messages(harness, tpath)
+                except OSError:
+                    pass
 
-            for block_id, is_detached, meta in candidates:
-                state, harness, agent_sid, cwd = inspect_live_block_agent(sid, block_id)
-                if state != "agent" or not (harness and agent_sid):
-                    continue
+            mtime = os.path.getmtime(tpath) if (tpath and os.path.isfile(tpath)) else now
 
-                existed = db.execute(
-                    "SELECT window_id, window_label FROM agents WHERE agent_session_id = ?", (agent_sid,)
-                ).fetchone()
+            row = {
+                "agent_session_id": agent_sid,
+                "harness": harness.name,
+                "rex_session_id": sid,
+                "rex_session_label": slabel,
+                "window_id": wid,
+                "window_label": wlabel,
+                "block_id": block_id,
+                "block_label": blabel,
+                "cwd": cwd,
+                "source": "backfill",
+                "started_at": mtime,
+                "updated_at": mtime,
+                "last_user_message": user_msg,
+                "last_assistant_message": asst_msg,
+            }
 
-                if is_detached:
-                    blabel = meta
-                    wid = (existed[0] if existed and existed[0] else "")
-                    wlabel = (existed[1] if existed and existed[1] else blabel)
-                else:
-                    wid, wlabel, blabel = meta
-
-                tpath = harness.find_transcript(agent_sid, cwd)
-                user_msg = asst_msg = None
-                if tpath:
-                    try:
-                        user_msg, asst_msg = last_messages(harness, tpath)
-                    except OSError:
-                        pass
-
-                mtime = os.path.getmtime(tpath) if (tpath and os.path.isfile(tpath)) else now
-
-                row = {
-                    "agent_session_id": agent_sid,
-                    "harness": harness.name,
-                    "rex_session_id": sid,
-                    "rex_session_label": slabel,
-                    "window_id": wid,
-                    "window_label": wlabel,
-                    "block_id": block_id,
-                    "block_label": blabel,
-                    "cwd": cwd,
-                    "source": "backfill",
-                    "started_at": mtime,
-                    "updated_at": mtime,
-                    "last_user_message": user_msg,
-                    "last_assistant_message": asst_msg,
-                }
-
-                db.execute(
-                    """
-                    INSERT INTO agents (
-                        agent_session_id, harness, rex_session_id, rex_session_label,
-                        window_id, window_label, block_id, block_label, cwd, source,
-                        started_at, updated_at, closed_at, archived_at,
-                        last_user_message, last_assistant_message
-                    ) VALUES (
-                        :agent_session_id, :harness, :rex_session_id, :rex_session_label,
-                        :window_id, :window_label, :block_id, :block_label, :cwd, :source,
-                        :started_at, :updated_at, NULL, NULL,
-                        :last_user_message, :last_assistant_message
-                    )
-                    ON CONFLICT (agent_session_id) DO UPDATE SET
-                        rex_session_id = excluded.rex_session_id,
-                        rex_session_label = excluded.rex_session_label,
-                        window_id = CASE WHEN excluded.window_id != '' THEN excluded.window_id ELSE agents.window_id END,
-                        window_label = COALESCE(excluded.window_label, agents.window_label),
-                        block_id = excluded.block_id,
-                        block_label = excluded.block_label,
-                        cwd = COALESCE(excluded.cwd, agents.cwd),
-                        updated_at = MAX(agents.updated_at, excluded.updated_at),
-                        closed_at = NULL,
-                        archived_at = NULL,
-                        last_user_message = COALESCE(excluded.last_user_message, agents.last_user_message),
-                        last_assistant_message = COALESCE(excluded.last_assistant_message, agents.last_assistant_message)
-                    """,
-                    row,
+            db.execute(
+                """
+                INSERT INTO agents (
+                    agent_session_id, harness, rex_session_id, rex_session_label,
+                    window_id, window_label, block_id, block_label, cwd, source,
+                    started_at, updated_at, closed_at, archived_at,
+                    last_user_message, last_assistant_message
+                ) VALUES (
+                    :agent_session_id, :harness, :rex_session_id, :rex_session_label,
+                    :window_id, :window_label, :block_id, :block_label, :cwd, :source,
+                    :started_at, :updated_at, NULL, NULL,
+                    :last_user_message, :last_assistant_message
                 )
+                ON CONFLICT (agent_session_id) DO UPDATE SET
+                    rex_session_id = excluded.rex_session_id,
+                    rex_session_label = excluded.rex_session_label,
+                    window_id = CASE WHEN excluded.window_id != '' THEN excluded.window_id ELSE agents.window_id END,
+                    window_label = COALESCE(excluded.window_label, agents.window_label),
+                    block_id = excluded.block_id,
+                    block_label = excluded.block_label,
+                    cwd = COALESCE(excluded.cwd, agents.cwd),
+                    updated_at = MAX(agents.updated_at, excluded.updated_at),
+                    closed_at = NULL,
+                    archived_at = NULL,
+                    last_user_message = COALESCE(excluded.last_user_message, agents.last_user_message),
+                    last_assistant_message = COALESCE(excluded.last_assistant_message, agents.last_assistant_message)
+                """,
+                row,
+            )
 
-                if existed:
-                    updated += 1
-                else:
-                    inserted += 1
+            if existed:
+                updated += 1
+            else:
+                inserted += 1
 
     return inserted + updated, inserted, updated
 
@@ -715,20 +767,20 @@ def reconcile(seed_status=False):
             if b.get("placement") == "detached":
                 detached[b["block_id"]] = (sid, slabel, b.get("label"))
 
+    all_block_sessions = {b: m[0] for b, m in live.items()}
+    all_block_sessions.update({b: m[0] for b, m in detached.items()})
+    inspected = inspect_live_blocks(all_block_sessions)
+
     block_state = {}
     live_agent_blocks = {}
 
-    for block_id, meta in live.items():
-        state, agent_sid = running_agent_in_block(meta[0], block_id)
+    for block_id, (state, _harness, agent_sid, _cwd) in inspected.items():
         block_state[block_id] = (state, agent_sid)
         if state == "agent" and agent_sid:
-            live_agent_blocks[agent_sid] = (block_id, meta, False)
-
-    for block_id, meta in detached.items():
-        state, agent_sid = running_agent_in_block(meta[0], block_id)
-        block_state[block_id] = (state, agent_sid)
-        if state == "agent" and agent_sid:
-            live_agent_blocks[agent_sid] = (block_id, meta, True)
+            if block_id in live:
+                live_agent_blocks[agent_sid] = (block_id, live[block_id], False)
+            elif block_id in detached:
+                live_agent_blocks[agent_sid] = (block_id, detached[block_id], True)
 
     now = time.time()
 
