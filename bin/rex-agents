@@ -1239,7 +1239,6 @@ def cmd_setup(args):
     print("\nSetup complete! Shortcuts (customizable in ~/.config/rex/init.lua):")
     print("  ⌥⌘R   Resume closed agent or reattach background pane")
     print("  ⌥⌘B   Send current pane to background (keeps running)")
-    print("  ⇧⌥⌘R  Archive old closed sessions")
     print("  ⇧⌘P   Palette actions: Unarchive Sessions, Kill Background Panes")
 
 
@@ -1281,7 +1280,7 @@ def cmd_doctor():
         status("FAIL", f"rex config check failed: {(chk.stderr or chk.stdout).strip()}")
 
     act = rex_run("actions", check=False)
-    expected = ("resume_agent", "background_block", "archive_agents", "unarchive_agents", "kill_background_panes")
+    expected = ("resume_agent", "background_block", "unarchive_agents", "kill_background_panes")
     missing = [a for a in expected if a not in (act.stdout or "")]
     if not missing:
         status("OK", f"All {len(expected)} Rex actions registered")

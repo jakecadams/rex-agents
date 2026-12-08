@@ -5,7 +5,6 @@
 --   require("rex_agents").setup({
 --     keys = {
 --       resume     = "alt+cmd+r",       -- set to false to disable
---       archive    = "shift+alt+cmd+r",
 --       background = "alt+cmd+b",
 --     },
 --     recreate_session = true,
@@ -19,7 +18,6 @@ local M = {}
 
 local DEFAULT_KEYS = {
   resume          = "alt+cmd+r",
-  archive         = "shift+alt+cmd+r",
   background      = "alt+cmd+b",
   unarchive       = false,
   kill_background = false,
@@ -370,51 +368,7 @@ function M.setup(opts)
     end,
   }
 
-  -- 3. Multi-select archive over closed sessions
-  rex.action{
-    name     = "archive_agents",
-    title    = "Agents: Archive Closed Sessions…",
-    category = "Agents",
-    keywords = "claude antigravity agy delete remove hide clear history",
-    run      = function(ctx)
-      local items = load_picker_rows(cli, "--closed")
-      if #items == 0 then
-        rex.ui.pick{
-          title       = "No closed agent sessions to archive",
-          placeholder = "All clear",
-          items       = {},
-        }
-        return
-      end
-
-      local ids, why, detail = rex.ui.pick{
-        title       = "Archive closed agents",
-        placeholder = "Select sessions to hide, then press ⌘Return…",
-        multiple    = true,
-        confirm     = "Archive",
-        items       = items,
-      }
-      if ids == nil then
-        if why ~= "cancelled" then
-          rex.log("warn", "archive_agents: pick ended (" .. tostring(why) .. ") " .. tostring(detail or ""))
-        end
-        return
-      end
-      if #ids == 0 then return end
-
-      local argv = { cli, "archive", "--ids" }
-      for _, id in ipairs(ids) do argv[#argv + 1] = id end
-
-      local out, err = rex.exec(argv, { timeout = 10 })
-      if out == nil or not out.ok then
-        error("archive failed: " .. tostring(err or (out and out.stderr)), 0)
-      end
-
-      return { archived = #ids }
-    end,
-  }
-
-  -- 4. Multi-select unarchive over archived sessions (palette-only by default)
+  -- 3. Multi-select unarchive over archived sessions (palette-only by default)
   rex.action{
     name     = "unarchive_agents",
     title    = "Agents: Unarchive Sessions…",
@@ -458,7 +412,7 @@ function M.setup(opts)
     end,
   }
 
-  -- 5. Multi-select kill over live detached background panes (palette-only by default)
+  -- 4. Multi-select kill over live detached background panes (palette-only by default)
   rex.action{
     name     = "kill_background_panes",
     title    = "Pane: Kill Background Panes…",
@@ -513,7 +467,6 @@ function M.setup(opts)
 
   if keys.background then rex.bind(keys.background, "background_block") end
   if keys.resume then rex.bind(keys.resume, "resume_agent") end
-  if keys.archive then rex.bind(keys.archive, "archive_agents") end
   if keys.unarchive then rex.bind(keys.unarchive, "unarchive_agents") end
   if keys.kill_background then rex.bind(keys.kill_background, "kill_background_panes") end
 end

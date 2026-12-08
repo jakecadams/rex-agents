@@ -44,7 +44,6 @@ cd rex-agents && git pull && rex config reload && rex-agents install-daemon
 | --- | --- | --- |
 | `⌥⌘R` | `Agents: Resume or Reattach…` | Unified native picker: live background panes at top (`bg` / `bg · working` / `bg · done`), closed agent sessions below. Reattaches live blocks or resumes closed sessions in their original Rex session. |
 | `⌥⌘B` | `Pane: Send to Background (Keep Running)` | Detaches the focused pane (and hides its tab if it was the only pane) while keeping its process running. |
-| `⇧⌥⌘R` | `Agents: Archive Closed Sessions…` | Multi-select picker (`⌘Return`) to hide old closed sessions from `⌥⌘R`. |
 | `⇧⌘P` | `Agents: Unarchive Sessions…` | Multi-select picker to restore archived sessions. |
 | `⇧⌘P` | `Pane: Kill Background Panes…` | Multi-select picker to terminate detached background panes without reattaching them. |
 
@@ -57,7 +56,6 @@ require("rex_agents").setup({
   -- Remap any shortcut, or set to false to disable its binding:
   keys = {
     resume          = "alt+cmd+r",
-    archive         = "shift+alt+cmd+r",
     background      = "alt+cmd+b",
     unarchive       = false,
     kill_background = false,
