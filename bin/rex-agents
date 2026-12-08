@@ -6,6 +6,7 @@ Commands:
   turn <harness>     Stop hook. Saves the last user and assistant message from the transcript.
   watch              Follows `rex events --all` for renames, closes, status, and process changes.
   reconcile          Syncs SQLite rows with live Rex windows, detached blocks, and running agents.
+  backfill           Scans all currently open/background Rex panes and records any live agents into SQLite.
   list [query]       Lists recorded sessions (`--all` includes archived and empty sessions).
   picker             Prints JSON items for rex_agents.lua (`--closed`, `--detached`, `--archived`, `--archive-retention-days N`).
   archive <id...>    Moves closed sessions to archive (hidden from ⌥⌘R; auto-deleted after retention window).
@@ -22,6 +23,7 @@ Store: $XDG_STATE_HOME/rex-agents/agents.db (default ~/.local/state/rex-agents/a
 """
 import argparse
 import fcntl
+import glob
 import json
 import os
 import plistlib
@@ -179,6 +181,11 @@ class ClaudeHarness:
         return None, None
 
     @classmethod
+    def find_transcript(cls, session_id, cwd=None):
+        matches = glob.glob(os.path.expanduser(f"~/.claude/projects/*/{session_id}.jsonl"))
+        return matches[0] if matches else None
+
+    @classmethod
     def detect_live_session(cls, fg):
         pid = fg.get("pid")
         argv0 = os.path.basename((fg.get("argv0") or "").lstrip("-"))
@@ -297,6 +304,11 @@ class AntigravityHarness:
         if entry.get("type") == "PLANNER_RESPONSE" and text.strip():
             return "assistant", text
         return None, None
+
+    @classmethod
+    def find_transcript(cls, session_id, cwd=None):
+        path = os.path.expanduser(f"~/.gemini/antigravity-cli/brain/{session_id}/.system_generated/logs/transcript.jsonl")
+        return path if os.path.isfile(path) else None
 
     @classmethod
     def detect_live_session(cls, fg):
@@ -531,32 +543,154 @@ def _save_status(db, block_id, record):
         db.execute(STATUS_SQL, (record.get("state"), record.get("kind"), record.get("msg"), time.time(), block_id, harness))
 
 
-def running_agent_in_block(session_id, block_id):
+def inspect_live_block_agent(session_id, block_id):
     """Inspect a live block's foreground process.
 
-    Returns (state, agent_session_id):
-      - ("agent", sid) when a known harness conversation is live
-      - ("shell", None) when sitting at a bare shell prompt
-      - ("other", None) when running another command or an agent still starting up
+    Returns (state, harness, agent_session_id, cwd):
+      - ("agent", harness_cls, sid, cwd) when a known harness conversation is live
+      - ("shell", None, None, cwd) when sitting at a bare shell prompt
+      - ("other", None, None, cwd) when running another command or an agent still starting up
     """
     try:
         proc = rex_json("block", "call", "-s", session_id, "-b", block_id, "process", "{}", flag=None)
     except (subprocess.SubprocessError, ValueError):
-        return "other", None
+        return "other", None, None, None
 
     fg = proc.get("foreground") or {}
+    cwd = fg.get("cwd")
     name = (fg.get("name") or "").lstrip("-")
     argv0 = os.path.basename((fg.get("argv0") or "").lstrip("-"))
 
     if name in SHELLS or argv0 in SHELLS:
-        return "shell", None
+        return "shell", None, None, cwd
 
     for harness in HARNESSES.values():
         detected = harness.detect_live_session(fg)
         if detected is not None:
-            return ("agent", detected) if detected else ("other", None)
+            return ("agent", harness, detected, cwd) if detected else ("other", harness, None, cwd)
 
-    return "other", None
+    return "other", None, None, cwd
+
+
+def running_agent_in_block(session_id, block_id):
+    state, _harness, agent_sid, _cwd = inspect_live_block_agent(session_id, block_id)
+    return state, agent_sid
+
+
+def backfill():
+    """Scan all currently live Rex panes (placed and detached) and record any running agents."""
+    now = time.time()
+    inserted = updated = 0
+
+    with connect() as db:
+        for s in rex_json("session", "ls").get("sessions", []):
+            sid = s["session_id"]
+            view = rex_json("session", "inspect", sid)
+            slabel = view.get("label")
+
+            # Collect placed blocks (block_id -> (window_id, window_label, block_label))
+            placed = {}
+            for w in view.get("windows", []):
+                wid, wlabel = w["window_id"], w.get("label")
+                for b, blabel in _block_labels(w).items():
+                    placed[b] = (wid, wlabel, blabel)
+
+            # Also include live detached background blocks
+            detached = {}
+            try:
+                for b in rex_json("block", "ls", "-s", sid).get("blocks", []):
+                    if b.get("placement") == "detached":
+                        detached[b["block_id"]] = b.get("label")
+            except (subprocess.SubprocessError, ValueError):
+                pass
+
+            candidates = [(bid, False, meta) for bid, meta in placed.items()]
+            candidates.extend((bid, True, blabel) for bid, blabel in detached.items())
+
+            for block_id, is_detached, meta in candidates:
+                state, harness, agent_sid, cwd = inspect_live_block_agent(sid, block_id)
+                if state != "agent" or not (harness and agent_sid):
+                    continue
+
+                existed = db.execute(
+                    "SELECT window_id, window_label FROM agents WHERE agent_session_id = ?", (agent_sid,)
+                ).fetchone()
+
+                if is_detached:
+                    blabel = meta
+                    wid = (existed[0] if existed and existed[0] else "")
+                    wlabel = (existed[1] if existed and existed[1] else blabel)
+                else:
+                    wid, wlabel, blabel = meta
+
+                tpath = harness.find_transcript(agent_sid, cwd)
+                user_msg = asst_msg = None
+                if tpath:
+                    try:
+                        user_msg, asst_msg = last_messages(harness, tpath)
+                    except OSError:
+                        pass
+
+                mtime = os.path.getmtime(tpath) if (tpath and os.path.isfile(tpath)) else now
+
+                row = {
+                    "agent_session_id": agent_sid,
+                    "harness": harness.name,
+                    "rex_session_id": sid,
+                    "rex_session_label": slabel,
+                    "window_id": wid,
+                    "window_label": wlabel,
+                    "block_id": block_id,
+                    "block_label": blabel,
+                    "cwd": cwd,
+                    "source": "backfill",
+                    "started_at": mtime,
+                    "updated_at": mtime,
+                    "last_user_message": user_msg,
+                    "last_assistant_message": asst_msg,
+                }
+
+                db.execute(
+                    """
+                    INSERT INTO agents (
+                        agent_session_id, harness, rex_session_id, rex_session_label,
+                        window_id, window_label, block_id, block_label, cwd, source,
+                        started_at, updated_at, closed_at, archived_at,
+                        last_user_message, last_assistant_message
+                    ) VALUES (
+                        :agent_session_id, :harness, :rex_session_id, :rex_session_label,
+                        :window_id, :window_label, :block_id, :block_label, :cwd, :source,
+                        :started_at, :updated_at, NULL, NULL,
+                        :last_user_message, :last_assistant_message
+                    )
+                    ON CONFLICT (agent_session_id) DO UPDATE SET
+                        rex_session_id = excluded.rex_session_id,
+                        rex_session_label = excluded.rex_session_label,
+                        window_id = CASE WHEN excluded.window_id != '' THEN excluded.window_id ELSE agents.window_id END,
+                        window_label = COALESCE(excluded.window_label, agents.window_label),
+                        block_id = excluded.block_id,
+                        block_label = excluded.block_label,
+                        cwd = COALESCE(excluded.cwd, agents.cwd),
+                        updated_at = MAX(agents.updated_at, excluded.updated_at),
+                        closed_at = NULL,
+                        archived_at = NULL,
+                        last_user_message = COALESCE(excluded.last_user_message, agents.last_user_message),
+                        last_assistant_message = COALESCE(excluded.last_assistant_message, agents.last_assistant_message)
+                    """,
+                    row,
+                )
+
+                if existed:
+                    updated += 1
+                else:
+                    inserted += 1
+
+    return inserted + updated, inserted, updated
+
+
+def cmd_backfill():
+    total, inserted, updated = backfill()
+    print(f"backfilled {total} live agent pane(s) ({inserted} new, {updated} updated)")
 
 
 def reconcile(seed_status=False):
@@ -1259,6 +1393,13 @@ def cmd_setup(args):
             else:
                 print(f"  WARN: rex config reload failed: {rel.stderr.strip()}")
 
+    if not args.skip_backfill:
+        try:
+            total, inserted, updated = backfill()
+            print(f"  backfilled {total} live agent pane(s) ({inserted} new, {updated} updated)")
+        except Exception as err:
+            print(f"  WARN: skipped backfill ({err})")
+
     if not args.skip_daemon:
         install_daemon()
 
@@ -1388,6 +1529,7 @@ def build_parser():
 
     sub.add_parser("watch")
     sub.add_parser("reconcile")
+    sub.add_parser("backfill")
 
     p_list = sub.add_parser("list")
     p_list.add_argument("query", nargs="?")
@@ -1416,6 +1558,7 @@ def build_parser():
     p_setup.add_argument("--no-edit-init", action="store_true")
     p_setup.add_argument("--skip-hooks", action="store_true")
     p_setup.add_argument("--skip-daemon", action="store_true")
+    p_setup.add_argument("--skip-backfill", action="store_true")
     p_setup.add_argument("--claude-flags", default=None)
     p_setup.add_argument("--antigravity-flags", default=None)
 
@@ -1441,6 +1584,8 @@ def main():
         cmd_watch()
     elif args.cmd == "reconcile":
         reconcile(True)
+    elif args.cmd == "backfill":
+        cmd_backfill()
     elif args.cmd == "list":
         cmd_list(args)
     elif args.cmd == "picker":

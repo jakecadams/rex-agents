@@ -30,6 +30,7 @@ cd rex-agents
    - Prompts you for any default resume flags per agent (press Enter for none).
    - Idempotently registers `SessionStart` / `Stop` hooks (`~/.claude/settings.json` and/or `~/.gemini/config/hooks.json`).
    - Asks before appending a marked `require("rex_agents").setup(…)` block to `~/.config/rex/init.lua` and reloads Rex config.
+   - Backfills any currently open Claude Code / Antigravity panes so they're tracked immediately.
    - Installs and starts the `local.rex-agents` LaunchAgent watcher.
 
 To upgrade later:
@@ -108,6 +109,7 @@ rex-agents archive <id...>     # Archive sessions (hidden from ⌥⌘R)
 rex-agents unarchive <id...>   # Restore archived sessions
 rex-agents delete <id...>      # Permanently remove rows from SQLite (prefix match supported)
 rex-agents prune --days 30     # Delete archived rows older than N days
+rex-agents backfill            # Scan currently live Rex panes and record running agents
 rex-agents reconcile           # Force a live sync with Rex right now
 ```
 
