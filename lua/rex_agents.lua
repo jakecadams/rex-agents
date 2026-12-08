@@ -12,6 +12,7 @@
 --     },
 --     recreate_session       = true,
 --     archive_retention_days = 30,      -- auto-delete archived rows after N days (false/0 to keep forever)
+--     auto_update            = false,   -- true or { interval_hours = 1, remote = "origin", branch = "main" }
 --     agents = {
 --       claude      = { flags = { "--dangerously-skip-permissions" } },
 --       antigravity = { bin = "agy", flags = { "--dangerously-skip-permissions" } },
@@ -159,6 +160,58 @@ local function ensure_attached(ctx, target)
   end
 end
 
+local function sync_auto_update_config(auto_update)
+  local home = os.getenv("HOME")
+  if not home or home == "" then return end
+
+  local enabled = false
+  local interval_hours = 1
+  local remote = "origin"
+  local branch = "main"
+
+  if auto_update == true then
+    enabled = true
+  elseif type(auto_update) == "table" then
+    enabled = auto_update.enabled ~= false
+    if type(auto_update.interval_hours) == "number" and auto_update.interval_hours > 0 then
+      interval_hours = auto_update.interval_hours
+    end
+    if type(auto_update.remote) == "string" and auto_update.remote ~= "" then
+      remote = auto_update.remote
+    end
+    if type(auto_update.branch) == "string" and auto_update.branch ~= "" then
+      branch = auto_update.branch
+    end
+  end
+
+  local function json_str(s)
+    return '"' .. tostring(s):gsub("\\", "\\\\"):gsub('"', '\\"') .. '"'
+  end
+
+  local payload = string.format(
+    '{"enabled":%s,"interval_hours":%s,"remote":%s,"branch":%s}\n',
+    enabled and "true" or "false",
+    tostring(interval_hours),
+    json_str(remote),
+    json_str(branch)
+  )
+
+  local path = home .. "/.local/state/rex-agents/auto-update.json"
+  local existing = nil
+  local rf = io.open(path, "r")
+  if rf then
+    existing = rf:read("*a")
+    rf:close()
+  end
+  if existing == payload then return end
+
+  local wf = io.open(path, "w")
+  if wf then
+    wf:write(payload)
+    wf:close()
+  end
+end
+
 function M.setup(opts)
   opts = opts or {}
   local cli = resolve_cli(opts.cli)
@@ -166,6 +219,7 @@ function M.setup(opts)
   local archive_retention_days = opts.archive_retention_days
   if archive_retention_days == nil then archive_retention_days = 30 end
   local agents = merge_agent_config(DEFAULT_AGENTS, opts.agents)
+  pcall(sync_auto_update_config, opts.auto_update)
 
   local keys = {}
   for k, v in pairs(DEFAULT_KEYS) do keys[k] = v end

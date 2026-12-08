@@ -16,6 +16,7 @@ Commands:
   prune --days N     Deletes archived sessions older than N days from the SQLite registry.
   resume [query]     Resumes or reattaches the best matching session via `rex do resume_agent`.
   setup              Interactive setup wizard (hooks, init.lua snippet, LaunchAgent).
+  update             Fast-forwards the git checkout, refreshes hooks/config, and restarts the watcher.
   doctor             Verifies Rex Server API version, config, hooks, watcher, and database.
   install-daemon     Writes and loads the macOS LaunchAgent for `watch`.
   uninstall          Removes LaunchAgent, hooks, marked init.lua block, and symlinks (`--purge` deletes DB).
@@ -44,6 +45,16 @@ STATE_DIR = os.path.join(XDG_STATE_HOME, "rex-agents")
 DB_PATH = os.path.join(STATE_DIR, "agents.db")
 LOCK_PATH = os.path.join(STATE_DIR, "watch.lock")
 LOG_PATH = os.path.join(STATE_DIR, "watch.log")
+AUTO_UPDATE_CONFIG_PATH = os.path.join(STATE_DIR, "auto-update.json")
+AUTO_UPDATE_STATE_PATH = os.path.join(STATE_DIR, "auto-update-state.json")
+
+DEFAULT_AUTO_UPDATE = {
+    "enabled": False,
+    "interval_hours": 1,
+    "remote": "origin",
+    "branch": "main",
+}
+MIN_UPDATE_INTERVAL_SECS = 60
 
 REX_CONFIG_DIR = os.path.join(XDG_CONFIG_HOME, "rex")
 REX_INIT_LUA = os.path.join(REX_CONFIG_DIR, "init.lua")
@@ -260,6 +271,21 @@ class ClaudeHarness:
         return False
 
     @classmethod
+    def has_any_hook(cls):
+        if not os.path.isfile(cls.settings_path):
+            return False
+        try:
+            with open(cls.settings_path) as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            return False
+        hooks = data.get("hooks") or {}
+        return any(
+            any(cls._is_our_hook(g) for g in hooks.get(ev, []))
+            for ev in ("SessionStart", "UserPromptSubmit", "Stop")
+        )
+
+    @classmethod
     def hooks_installed(cls):
         if not os.path.isfile(cls.settings_path):
             return False
@@ -411,6 +437,17 @@ class AntigravityHarness:
         if not cls.matches_fg(fg):
             return None
         return cls.detect_live_sessions_batch([fg["pid"]]).get(fg["pid"], "")
+
+    @classmethod
+    def has_any_hook(cls):
+        if not os.path.isfile(cls.hooks_path):
+            return False
+        try:
+            with open(cls.hooks_path) as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            return False
+        return isinstance(data.get(cls.hook_key), dict)
 
     @classmethod
     def hooks_installed(cls):
@@ -1004,6 +1041,266 @@ def reconcile(seed_status=False):
                     _save_status(db, block_id, record)
 
 
+# ---------------------------------------------------------------------------
+# Auto-update & manual `update`
+# ---------------------------------------------------------------------------
+
+
+def find_git():
+    return shutil.which("git") or "/usr/bin/git"
+
+
+def repo_dir():
+    return os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+
+
+def _git_env():
+    env = os.environ.copy()
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env.setdefault("GIT_SSH_COMMAND", "ssh -o BatchMode=yes")
+    return env
+
+
+def _git(repo, *args, timeout=20):
+    return subprocess.run(
+        [find_git(), "-C", repo, *args],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        env=_git_env(),
+    )
+
+
+def load_auto_update_config():
+    cfg = dict(DEFAULT_AUTO_UPDATE)
+    if not os.path.isfile(AUTO_UPDATE_CONFIG_PATH):
+        return cfg
+    try:
+        with open(AUTO_UPDATE_CONFIG_PATH) as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return cfg
+    if isinstance(data, dict):
+        if "enabled" in data:
+            cfg["enabled"] = bool(data["enabled"])
+        if isinstance(data.get("interval_hours"), (int, float)) and data["interval_hours"] > 0:
+            cfg["interval_hours"] = float(data["interval_hours"])
+        if isinstance(data.get("remote"), str) and data["remote"]:
+            cfg["remote"] = data["remote"]
+        if isinstance(data.get("branch"), str) and data["branch"]:
+            cfg["branch"] = data["branch"]
+    return cfg
+
+
+def load_auto_update_state():
+    if not os.path.isfile(AUTO_UPDATE_STATE_PATH):
+        return {}
+    try:
+        with open(AUTO_UPDATE_STATE_PATH) as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_auto_update_state(state):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    tmp = f"{AUTO_UPDATE_STATE_PATH}.tmp"
+    with open(tmp, "w") as f:
+        json.dump(state, f, indent=2)
+        f.write("\n")
+    os.replace(tmp, AUTO_UPDATE_STATE_PATH)
+
+
+def is_update_due(cfg, state, now=None):
+    if not cfg.get("enabled"):
+        return False
+    now = time.time() if now is None else now
+    interval = max(MIN_UPDATE_INTERVAL_SECS, float(cfg.get("interval_hours") or 1) * 3600.0)
+    last_check = float(state.get("last_check_at") or 0)
+    return (now - last_check) >= interval
+
+
+def _check_python_syntax(path):
+    with open(path, encoding="utf-8") as f:
+        source = f.read()
+    compile(source, path, "exec")
+
+
+def apply_update(old_rev=None, new_rev=None, repo=None, restart_daemon=True):
+    """Apply post-pull steps using the newly updated code on disk."""
+    repo = repo or repo_dir()
+    changed = None
+    if old_rev and new_rev:
+        diff = _git(repo, "diff", "--name-only", old_rev, new_rev, timeout=10)
+        if diff.returncode == 0:
+            changed = set(diff.stdout.splitlines())
+
+    bin_changed = changed is None or "bin/rex-agents" in changed
+    lua_changed = changed is None or "lua/rex_agents.lua" in changed
+    actions = []
+
+    if bin_changed:
+        cli_path = _cli_path()
+        upgraded = []
+        for harness in HARNESSES.values():
+            if harness.detect() and harness.has_any_hook():
+                harness.install_hooks(cli_path)
+                upgraded.append(harness.name)
+        if upgraded:
+            actions.append(f"hooks refreshed ({', '.join(upgraded)})")
+
+        try:
+            with connect():
+                pass
+            backfill()
+            actions.append("backfill synced")
+        except Exception as err:
+            actions.append(f"backfill skipped ({err})")
+
+    if lua_changed:
+        chk = rex_run("config", "check", check=False)
+        if chk.returncode == 0:
+            rel = rex_run("config", "reload", check=False)
+            if rel.returncode == 0:
+                actions.append("Rex config reloaded")
+            else:
+                actions.append(f"Rex reload failed ({rel.stderr.strip()})")
+        else:
+            actions.append("Rex config check failed (reload skipped)")
+
+    if restart_daemon and bin_changed and os.path.isfile(PLIST_PATH):
+        try:
+            _check_python_syntax(_cli_path())
+            install_daemon()
+            actions.append("watcher restarted")
+        except Exception as err:
+            actions.append(f"watcher restart skipped ({err})")
+
+    return actions
+
+
+def run_update(remote=None, branch=None, repo=None, from_watcher=False, run_apply=True):
+    """Fetch and fast-forward the rex-agents git checkout safely (never clobbers dirty work)."""
+    cfg = load_auto_update_config()
+    remote = remote or cfg["remote"]
+    branch = branch or cfg["branch"]
+    repo = repo or repo_dir()
+    now = time.time()
+
+    def finish(result):
+        save_auto_update_state({
+            "last_check_at": now,
+            "status": result["status"],
+            "message": result["message"],
+            "rev": result.get("new_rev") or result.get("old_rev"),
+        })
+        return result
+
+    try:
+        inside = _git(repo, "rev-parse", "--is-inside-work-tree", timeout=5)
+    except (OSError, subprocess.SubprocessError) as err:
+        return finish({"status": "error", "message": f"git unavailable ({err})"})
+    if inside.returncode != 0 or inside.stdout.strip() != "true":
+        return finish({"status": "skipped", "message": f"{repo} is not a git checkout"})
+
+    head_res = _git(repo, "rev-parse", "HEAD", timeout=5)
+    old_rev = head_res.stdout.strip() if head_res.returncode == 0 else None
+
+    cur_branch = _git(repo, "rev-parse", "--abbrev-ref", "HEAD", timeout=5).stdout.strip()
+    if cur_branch != branch:
+        return finish({"status": "skipped", "old_rev": old_rev, "message": f"on branch {cur_branch}, expected {branch}"})
+
+    dirty = _git(repo, "status", "--porcelain", "--untracked-files=no", timeout=5)
+    if dirty.returncode != 0:
+        return finish({"status": "error", "old_rev": old_rev, "message": dirty.stderr.strip() or "git status failed"})
+    if dirty.stdout.strip():
+        return finish({"status": "skipped", "old_rev": old_rev, "message": "working tree has uncommitted changes"})
+
+    try:
+        fetched = _git(repo, "fetch", "--quiet", remote, branch, timeout=20)
+    except subprocess.SubprocessError as err:
+        return finish({"status": "error", "old_rev": old_rev, "message": f"git fetch failed ({err})"})
+    if fetched.returncode != 0:
+        err = (fetched.stderr or fetched.stdout).strip() or f"exit {fetched.returncode}"
+        return finish({"status": "error", "old_rev": old_rev, "message": f"git fetch failed: {err}"})
+
+    target_ref = f"{remote}/{branch}"
+    target_res = _git(repo, "rev-parse", target_ref, timeout=5)
+    if target_res.returncode != 0:
+        return finish({"status": "error", "old_rev": old_rev, "message": f"remote ref {target_ref} not found"})
+    target_rev = target_res.stdout.strip()
+
+    if old_rev == target_rev:
+        return finish({"status": "up_to_date", "old_rev": old_rev, "new_rev": old_rev, "message": f"already up to date ({old_rev[:7]})"})
+
+    anc = _git(repo, "merge-base", "--is-ancestor", old_rev, target_rev, timeout=5)
+    if anc.returncode != 0:
+        return finish({"status": "skipped", "old_rev": old_rev, "message": "local branch has unpushed or diverged commits"})
+
+    merged = _git(repo, "merge", "--ff-only", target_rev, timeout=15)
+    if merged.returncode != 0:
+        err = (merged.stderr or merged.stdout).strip() or f"exit {merged.returncode}"
+        return finish({"status": "error", "old_rev": old_rev, "message": f"git merge --ff-only failed: {err}"})
+
+    diff = _git(repo, "diff", "--name-only", old_rev, target_rev, timeout=10)
+    changed = diff.stdout.splitlines() if diff.returncode == 0 else []
+    bin_changed = "bin/rex-agents" in changed
+
+    if bin_changed:
+        try:
+            _check_python_syntax(os.path.join(repo, "bin", "rex-agents"))
+        except SyntaxError as err:
+            return finish({
+                "status": "error",
+                "old_rev": old_rev,
+                "new_rev": target_rev,
+                "changed": changed,
+                "message": f"updated to {target_rev[:7]} but syntax check failed: {err}",
+            })
+
+    actions = []
+    if run_apply:
+        cmd = [sys.executable, _cli_path(), "update", "--apply-only", "--old-rev", old_rev, "--new-rev", target_rev]
+        if from_watcher:
+            cmd.append("--no-restart-daemon")
+        try:
+            applied = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+            if applied.stdout.strip():
+                actions.append(applied.stdout.strip())
+            elif applied.returncode != 0 and applied.stderr.strip():
+                actions.append(f"apply-update warning: {applied.stderr.strip()}")
+        except subprocess.SubprocessError as err:
+            actions.append(f"apply-update warning: {err}")
+
+    suffix = f"; {'; '.join(actions)}" if actions else ""
+    return finish({
+        "status": "updated",
+        "old_rev": old_rev,
+        "new_rev": target_rev,
+        "changed": changed,
+        "needs_restart": bool(from_watcher and bin_changed),
+        "message": f"updated {old_rev[:7]} -> {target_rev[:7]}{suffix}",
+    })
+
+
+def cmd_update(args):
+    if args.apply_only:
+        actions = apply_update(
+            old_rev=args.old_rev,
+            new_rev=args.new_rev,
+            restart_daemon=not args.no_restart_daemon,
+        )
+        if actions:
+            print(", ".join(actions))
+        return
+
+    res = run_update(remote=args.remote, branch=args.branch, from_watcher=False)
+    print(f"rex-agents: {res['message']}")
+    if res["status"] == "error":
+        sys.exit(1)
+
+
 def cmd_watch():
     os.makedirs(STATE_DIR, exist_ok=True)
     lock = open(LOCK_PATH, "w")
@@ -1014,18 +1311,48 @@ def cmd_watch():
         return
 
     wake = threading.Event()
+    restart_requested = threading.Event()
+    active_proc = [None]
 
     def reconciler():
-        while True:
+        while not restart_requested.is_set():
             wake.wait()
             time.sleep(2)
             wake.clear()
+            if restart_requested.is_set():
+                break
             try:
                 reconcile(False)
             except Exception as error:
                 log(f"reconcile failed: {error}")
 
+    def auto_updater():
+        # Wait briefly so startup reconcile completes before checking git remote.
+        if restart_requested.wait(15):
+            return
+        while not restart_requested.is_set():
+            try:
+                cfg = load_auto_update_config()
+                state = load_auto_update_state()
+                if is_update_due(cfg, state):
+                    res = run_update(remote=cfg["remote"], branch=cfg["branch"], from_watcher=True)
+                    if res["status"] in ("updated", "error", "skipped"):
+                        log(f"auto-update: {res['message']}")
+                    if res.get("needs_restart"):
+                        restart_requested.set()
+                        proc_ref = active_proc[0]
+                        if proc_ref is not None:
+                            try:
+                                proc_ref.terminate()
+                            except OSError:
+                                pass
+                        return
+            except Exception as error:
+                log(f"auto-update failed: {error}")
+            restart_requested.wait(60)
+
     threading.Thread(target=reconciler, daemon=True).start()
+    threading.Thread(target=auto_updater, daemon=True).start()
 
     while True:
         proc = subprocess.Popen(
@@ -1033,6 +1360,7 @@ def cmd_watch():
             stdout=subprocess.PIPE,
             text=True,
         )
+        active_proc[0] = proc
 
         try:
             reconcile(True)
@@ -1093,6 +1421,15 @@ def cmd_watch():
                 db.execute(sql, args)
 
         proc.wait()
+        active_proc[0] = None
+
+        if restart_requested.is_set():
+            log("restarting watcher to load updated bin/rex-agents")
+            lock.close()
+            sys.stdout.flush()
+            sys.stderr.flush()
+            os.execv(sys.executable, [sys.executable, os.path.abspath(__file__), "watch"])
+
         log("rex events ended; retrying in 5s")
         time.sleep(5)
 
@@ -1526,16 +1863,21 @@ def _lua_quote(s):
     return json.dumps(s)
 
 
-def _render_init_block(agent_flags):
+def _render_init_block(agent_flags, auto_update=False):
     non_empty = {name: flags for name, flags in agent_flags.items() if flags}
-    if not non_empty:
+    if not non_empty and not auto_update:
         body = 'require("rex_agents").setup()'
     else:
-        lines = ['require("rex_agents").setup({', "  agents = {"]
-        for name, flags in non_empty.items():
-            lua_flags = ", ".join(_lua_quote(f) for f in flags)
-            lines.append(f"    {name} = {{ flags = {{ {lua_flags} }} }},")
-        lines.extend(["  },", "})"])
+        lines = ['require("rex_agents").setup({']
+        if auto_update:
+            lines.append("  auto_update = true,")
+        if non_empty:
+            lines.append("  agents = {")
+            for name, flags in non_empty.items():
+                lua_flags = ", ".join(_lua_quote(f) for f in flags)
+                lines.append(f"    {name} = {{ flags = {{ {lua_flags} }} }},")
+            lines.append("  },")
+        lines.append("})")
         body = "\n".join(lines)
     return f"{INIT_START_MARKER}\n{body}\n{INIT_END_MARKER}"
 
@@ -1600,6 +1942,7 @@ def _remove_init_block():
 
 
 def cmd_setup(args):
+    os.makedirs(STATE_DIR, exist_ok=True)
     interactive = not args.non_interactive and sys.stdin.isatty()
     cli_path = _cli_path()
 
@@ -1639,12 +1982,17 @@ def cmd_setup(args):
         else:
             agent_flags[harness.name] = []
 
+    auto_update = bool(args.auto_update)
+    if not args.auto_update and interactive:
+        ans = input("\nEnable automatic git pull updates in the background? [y/N] ").strip().lower()
+        auto_update = ans in ("y", "yes")
+
     if not args.skip_hooks:
         for harness in detected:
             harness.install_hooks(cli_path)
             print(f"  installed {harness.display_name} hooks")
 
-    block = _render_init_block(agent_flags)
+    block = _render_init_block(agent_flags, auto_update=auto_update)
     edited = _update_init_lua(block, auto_yes=args.yes, no_edit=args.no_edit_init)
 
     if edited:
@@ -1749,6 +2097,23 @@ def cmd_doctor():
     except Exception as err:
         status("FAIL", f"Database error: {err}")
 
+    upd_cfg = load_auto_update_config()
+    if upd_cfg["enabled"]:
+        hours = upd_cfg["interval_hours"]
+        h_label = f"{int(hours)}h" if float(hours).is_integer() else f"{hours:g}h"
+        upd_state = load_auto_update_state()
+        last_at = upd_state.get("last_check_at")
+        last_msg = upd_state.get("message")
+        detail = f"every {h_label}, {upd_cfg['remote']}/{upd_cfg['branch']}"
+        if last_at:
+            when = _age(time.time() - last_at)
+            when_str = "just now" if when == "now" else f"{when} ago"
+            detail += f"; last check {when_str} ({last_msg or upd_state.get('status', '?')})"
+        level = "WARN" if upd_state.get("status") == "error" else "OK"
+        status(level, f"Auto-update enabled ({detail})")
+    else:
+        status("INFO", "Auto-update disabled (set auto_update = true in init.lua to enable)")
+
     if not ok:
         sys.exit(1)
 
@@ -1827,8 +2192,17 @@ def build_parser():
     p_setup.add_argument("--skip-hooks", action="store_true")
     p_setup.add_argument("--skip-daemon", action="store_true")
     p_setup.add_argument("--skip-backfill", action="store_true")
+    p_setup.add_argument("--auto-update", action="store_true")
     p_setup.add_argument("--claude-flags", default=None)
     p_setup.add_argument("--antigravity-flags", default=None)
+
+    p_upd = sub.add_parser("update")
+    p_upd.add_argument("--remote", default=None)
+    p_upd.add_argument("--branch", default=None)
+    p_upd.add_argument("--apply-only", action="store_true")
+    p_upd.add_argument("--old-rev", default=None)
+    p_upd.add_argument("--new-rev", default=None)
+    p_upd.add_argument("--no-restart-daemon", action="store_true")
 
     sub.add_parser("doctor")
     sub.add_parser("install-daemon")
@@ -1870,6 +2244,8 @@ def main():
         cmd_resume(args)
     elif args.cmd == "setup":
         cmd_setup(args)
+    elif args.cmd == "update":
+        cmd_update(args)
     elif args.cmd == "doctor":
         cmd_doctor()
     elif args.cmd == "install-daemon":

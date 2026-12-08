@@ -36,8 +36,10 @@ cd rex-agents
 To upgrade later:
 
 ```sh
-cd rex-agents && git pull && rex config reload && rex-agents install-daemon
+rex-agents update
 ```
+
+Or enable automatic background updates across all your Macs right in `~/.config/rex/init.lua` (`auto_update = true`, see below).
 
 ## Shortcuts & Actions
 
@@ -71,6 +73,13 @@ require("rex_agents").setup({
   -- Only removes rows from rex-agents' SQLite index; Claude/Antigravity transcripts on disk are untouched.
   archive_retention_days = 30,
 
+  -- Automatically fast-forward git updates in the background watcher (default: false).
+  -- Skips safely if you have uncommitted edits, local unpushed commits, or are on another branch.
+  -- When new commits land, refreshes hooks/DB, reloads Rex config (if Lua changed), and restarts the watcher.
+  auto_update = false,
+  -- Or customize interval / remote / branch:
+  -- auto_update = { enabled = true, interval_hours = 1, remote = "origin", branch = "main" },
+
   -- Per-agent resume defaults (default flags are empty `{}`):
   agents = {
     claude = {
@@ -102,7 +111,8 @@ rex config check && rex config reload
 ## CLI Commands
 
 ```sh
-rex-agents doctor              # Verify Rex Server API, config, hooks, watcher, and DB
+rex-agents doctor              # Verify Rex Server API, config, hooks, watcher, auto-update, and DB
+rex-agents update              # Fast-forward git checkout, refresh hooks/config, restart watcher
 rex-agents list [query]        # List tracked sessions (--all includes archived & empty)
 rex-agents resume [query]      # Resume/reattach best match (delegates to init.lua config)
 rex-agents archive <id...>     # Archive sessions (hidden from ⌥⌘R)

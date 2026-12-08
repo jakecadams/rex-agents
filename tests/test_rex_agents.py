@@ -3,6 +3,7 @@ import importlib.util
 import io
 import json
 import os
+import subprocess
 import tempfile
 import time
 import unittest
@@ -335,6 +336,115 @@ class LifecycleAndRetentionTests(IsolatedStateTestCase):
             archived_ids = [i["id"] for i in mod.picker_items(mode="archived")]
         self.assertEqual(resume_ids, ["closed-45d"])
         self.assertEqual(archived_ids, ["archived-5d"])
+
+
+class AutoUpdateTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state_dir = os.path.join(self.tmp.name, "state")
+        self.orig = (mod.STATE_DIR, mod.AUTO_UPDATE_CONFIG_PATH, mod.AUTO_UPDATE_STATE_PATH)
+        mod.STATE_DIR = self.state_dir
+        mod.AUTO_UPDATE_CONFIG_PATH = os.path.join(self.state_dir, "auto-update.json")
+        mod.AUTO_UPDATE_STATE_PATH = os.path.join(self.state_dir, "auto-update-state.json")
+
+    def tearDown(self):
+        mod.STATE_DIR, mod.AUTO_UPDATE_CONFIG_PATH, mod.AUTO_UPDATE_STATE_PATH = self.orig
+        self.tmp.cleanup()
+
+    def _git(self, cwd, *args):
+        env = os.environ.copy()
+        env.update({
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+        })
+        res = subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True, env=env)
+        self.assertEqual(res.returncode, 0, msg=f"git {args} failed: {res.stderr}")
+        return res.stdout.strip()
+
+    def _make_remote_and_clone(self):
+        remote = os.path.join(self.tmp.name, "remote.git")
+        seed = os.path.join(self.tmp.name, "seed")
+        clone = os.path.join(self.tmp.name, "clone")
+        os.makedirs(remote)
+        os.makedirs(seed)
+        self._git(remote, "init", "--bare", "-b", "main")
+        self._git(seed, "init", "-b", "main")
+        os.makedirs(os.path.join(seed, "bin"))
+        with open(os.path.join(seed, "bin", "rex-agents"), "w") as f:
+            f.write("#!/usr/bin/env python3\nX = 1\n")
+        self._git(seed, "add", ".")
+        self._git(seed, "commit", "-m", "init")
+        self._git(seed, "remote", "add", "origin", remote)
+        self._git(seed, "push", "-u", "origin", "main")
+        subprocess.run(["git", "clone", "-b", "main", remote, clone], check=True, capture_output=True)
+        return seed, clone
+
+    def test_is_update_due_respects_enabled_and_interval(self):
+        now = 10_000.0
+        self.assertFalse(mod.is_update_due({"enabled": False, "interval_hours": 1}, {}, now=now))
+        self.assertTrue(mod.is_update_due({"enabled": True, "interval_hours": 1}, {}, now=now))
+        self.assertFalse(mod.is_update_due({"enabled": True, "interval_hours": 1}, {"last_check_at": now - 1800}, now=now))
+        self.assertTrue(mod.is_update_due({"enabled": True, "interval_hours": 1}, {"last_check_at": now - 3601}, now=now))
+
+    def test_render_init_block_with_auto_update(self):
+        block = mod._render_init_block({"claude": ["--flag"]}, auto_update=True)
+        self.assertIn("auto_update = true,", block)
+        self.assertIn('claude = { flags = { "--flag" } },', block)
+
+        only_auto = mod._render_init_block({}, auto_update=True)
+        self.assertIn("auto_update = true,", only_auto)
+        self.assertNotIn("agents =", only_auto)
+
+    def test_run_update_lifecycle_and_safety_guards(self):
+        seed, clone = self._make_remote_and_clone()
+
+        # 1. Already up to date
+        res = mod.run_update(repo=clone, from_watcher=True, run_apply=False)
+        self.assertEqual(res["status"], "up_to_date")
+        self.assertEqual(mod.load_auto_update_state()["status"], "up_to_date")
+
+        # Push an upstream change to bin/rex-agents
+        with open(os.path.join(seed, "bin", "rex-agents"), "w") as f:
+            f.write("#!/usr/bin/env python3\nX = 2\n")
+        self._git(seed, "commit", "-am", "bump X")
+        self._git(seed, "push", "origin", "main")
+
+        # 2. Dirty working tree is skipped without clobbering edits
+        clone_bin = os.path.join(clone, "bin", "rex-agents")
+        with open(clone_bin, "w") as f:
+            f.write("#!/usr/bin/env python3\nX = 999\n")
+        res = mod.run_update(repo=clone, from_watcher=True, run_apply=False)
+        self.assertEqual(res["status"], "skipped")
+        self.assertIn("uncommitted", res["message"])
+        self._git(clone, "checkout", "--", "bin/rex-agents")
+
+        # 3. Non-main branch is skipped
+        self._git(clone, "checkout", "-b", "feature-test")
+        res = mod.run_update(repo=clone, from_watcher=True, run_apply=False)
+        self.assertEqual(res["status"], "skipped")
+        self.assertIn("feature-test", res["message"])
+        self._git(clone, "checkout", "main")
+
+        # 4. Clean main fast-forwards and flags watcher restart
+        res = mod.run_update(repo=clone, from_watcher=True, run_apply=False)
+        self.assertEqual(res["status"], "updated")
+        self.assertTrue(res["needs_restart"])
+        self.assertIn("bin/rex-agents", res["changed"])
+        self.assertIn("X = 2", _read_text(clone_bin))
+
+        # 5. Local unpushed commit is skipped safely
+        with open(clone_bin, "w") as f:
+            f.write("#!/usr/bin/env python3\nX = 3\n")
+        self._git(clone, "commit", "-am", "local commit")
+        with open(os.path.join(seed, "bin", "rex-agents"), "w") as f:
+            f.write("#!/usr/bin/env python3\nX = 4\n")
+        self._git(seed, "commit", "-am", "remote commit")
+        self._git(seed, "push", "origin", "main")
+        res = mod.run_update(repo=clone, from_watcher=True, run_apply=False)
+        self.assertEqual(res["status"], "skipped")
+        self.assertIn("diverged", res["message"])
 
 
 if __name__ == "__main__":
