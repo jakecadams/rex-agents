@@ -8,6 +8,7 @@
 --       background = "alt+cmd+b",
 --     },
 --     recreate_session = true,
+--     retention_days   = 30,            -- auto-delete closed rows older than N days (false/0 to keep forever)
 --     agents = {
 --       claude      = { flags = { "--dangerously-skip-permissions" } },
 --       antigravity = { bin = "agy", flags = { "--dangerously-skip-permissions" } },
@@ -19,7 +20,6 @@ local M = {}
 local DEFAULT_KEYS = {
   resume          = "alt+cmd+r",
   background      = "alt+cmd+b",
-  unarchive       = false,
   kill_background = false,
 }
 
@@ -115,9 +115,9 @@ local function build_resume_command(row, agents)
   return { os.getenv("SHELL") or "/bin/zsh", "-ilc", "exec " .. table.concat(quoted, " ") }
 end
 
-local function load_picker_rows(cli, flag)
+local function load_picker_rows(cli, extra_args)
   local argv = { cli, "picker" }
-  if flag then argv[#argv + 1] = flag end
+  for _, a in ipairs(extra_args or {}) do argv[#argv + 1] = a end
 
   local out, err = rex.exec(argv, { timeout = 10 })
   if out == nil or not out.ok then
@@ -158,6 +158,8 @@ function M.setup(opts)
   opts = opts or {}
   local cli = resolve_cli(opts.cli)
   local recreate_session = opts.recreate_session ~= false
+  local retention_days = opts.retention_days
+  if retention_days == nil then retention_days = 30 end
   local agents = merge_agent_config(DEFAULT_AGENTS, opts.agents)
 
   local keys = {}
@@ -215,7 +217,12 @@ function M.setup(opts)
     keywords = "claude antigravity agy closed background detached tab history restore",
     args     = { id = "string?" },
     run      = function(ctx, args)
-      local items, by_id = load_picker_rows(cli)
+      local picker_args = {}
+      if type(retention_days) == "number" and retention_days > 0 then
+        picker_args = { "--max-age-days", tostring(retention_days) }
+      end
+
+      local items, by_id = load_picker_rows(cli, picker_args)
 
       local picked_id = args.id
       if picked_id == nil then
@@ -368,58 +375,14 @@ function M.setup(opts)
     end,
   }
 
-  -- 3. Multi-select unarchive over archived sessions (palette-only by default)
-  rex.action{
-    name     = "unarchive_agents",
-    title    = "Agents: Unarchive Sessions…",
-    category = "Agents",
-    keywords = "claude antigravity agy restore show archived history",
-    run      = function(ctx)
-      local items = load_picker_rows(cli, "--archived")
-      if #items == 0 then
-        rex.ui.pick{
-          title       = "No archived agent sessions",
-          placeholder = "Archived sessions appear here",
-          items       = {},
-        }
-        return
-      end
-
-      local ids, why, detail = rex.ui.pick{
-        title       = "Restore archived agents",
-        placeholder = "Select sessions to show again, then press ⌘Return…",
-        multiple    = true,
-        confirm     = "Restore",
-        items       = items,
-      }
-      if ids == nil then
-        if why ~= "cancelled" then
-          rex.log("warn", "unarchive_agents: pick ended (" .. tostring(why) .. ") " .. tostring(detail or ""))
-        end
-        return
-      end
-      if #ids == 0 then return end
-
-      local argv = { cli, "unarchive", "--ids" }
-      for _, id in ipairs(ids) do argv[#argv + 1] = id end
-
-      local out, err = rex.exec(argv, { timeout = 10 })
-      if out == nil or not out.ok then
-        error("unarchive failed: " .. tostring(err or (out and out.stderr)), 0)
-      end
-
-      return { restored = #ids }
-    end,
-  }
-
-  -- 4. Multi-select kill over live detached background panes (palette-only by default)
+  -- 3. Multi-select kill over live detached background panes (palette-only by default)
   rex.action{
     name     = "kill_background_panes",
     title    = "Pane: Kill Background Panes…",
     category = "Pane",
     keywords = "detach background close stop kill terminate running",
     run      = function(ctx)
-      local items, by_id = load_picker_rows(cli, "--detached")
+      local items, by_id = load_picker_rows(cli, { "--detached" })
       if #items == 0 then
         rex.ui.pick{
           title       = "No background panes running",
@@ -467,7 +430,6 @@ function M.setup(opts)
 
   if keys.background then rex.bind(keys.background, "background_block") end
   if keys.resume then rex.bind(keys.resume, "resume_agent") end
-  if keys.unarchive then rex.bind(keys.unarchive, "unarchive_agents") end
   if keys.kill_background then rex.bind(keys.kill_background, "kill_background_panes") end
 end
 

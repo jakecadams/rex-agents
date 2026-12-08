@@ -6,11 +6,10 @@ Commands:
   turn <harness>     Stop hook. Saves the last user and assistant message from the transcript.
   watch              Follows `rex events --all` for renames, closes, status, and process changes.
   reconcile          Syncs SQLite rows with live Rex windows, detached blocks, and running agents.
-  list [query]       Lists recorded sessions (`--all` includes archived and empty sessions).
-  picker             Prints JSON items for rex_agents.lua (`--closed`, `--detached`, `--archived`).
-  archive <id...>    Hides sessions from the resume picker (reversible via `unarchive`).
-  unarchive <id...>  Restores archived sessions to the resume picker.
+  list [query]       Lists recorded sessions (`--all` includes empty sessions).
+  picker             Prints JSON items for rex_agents.lua (`--detached`, `--max-age-days N`).
   delete <id...>     Permanently deletes sessions from the SQLite registry.
+  prune --days N     Deletes closed sessions older than N days from the SQLite registry.
   resume [query]     Resumes or reattaches the best matching session via `rex do resume_agent`.
   setup              Interactive setup wizard (hooks, init.lua snippet, LaunchAgent).
   doctor             Verifies Rex Server API version, config, hooks, watcher, and database.
@@ -81,8 +80,7 @@ CREATE TABLE IF NOT EXISTS agents (
   status_kind TEXT,
   status_msg TEXT,
   status_at REAL,
-  block_label TEXT,
-  archived_at REAL
+  block_label TEXT
 );
 CREATE INDEX IF NOT EXISTS agents_window ON agents (window_id);
 CREATE INDEX IF NOT EXISTS agents_block ON agents (block_id);
@@ -96,7 +94,6 @@ MIGRATION_COLUMNS = {
     "status_msg": "TEXT",
     "status_at": "REAL",
     "block_label": "TEXT",
-    "archived_at": "REAL",
 }
 
 
@@ -432,7 +429,7 @@ def cmd_record(harness_name):
         rex_session_id = excluded.rex_session_id, rex_session_label = excluded.rex_session_label,
         window_id = excluded.window_id, window_label = excluded.window_label, block_id = excluded.block_id,
         block_label = excluded.block_label, cwd = excluded.cwd, source = excluded.source,
-        updated_at = excluded.updated_at, closed_at = NULL, archived_at = NULL
+        updated_at = excluded.updated_at, closed_at = NULL
     """
 
     with connect() as db:
@@ -603,14 +600,14 @@ def reconcile(seed_status=False):
                 session_id, session_label, block_label = meta
                 db.execute(
                     """UPDATE agents SET rex_session_id = ?, rex_session_label = ?, block_id = ?, block_label = ?,
-                       closed_at = NULL, archived_at = NULL WHERE agent_session_id = ?""",
+                       closed_at = NULL WHERE agent_session_id = ?""",
                     (session_id, session_label, block_id, block_label, agent_sid),
                 )
             else:
                 session_id, session_label, window_id, window_label, block_label = meta
                 db.execute(
                     """UPDATE agents SET rex_session_id = ?, rex_session_label = ?, window_id = ?, window_label = ?,
-                       block_id = ?, block_label = ?, closed_at = NULL, archived_at = NULL
+                       block_id = ?, block_label = ?, closed_at = NULL
                        WHERE agent_session_id = ?""",
                     (session_id, session_label, window_id, window_label, block_id, block_label, agent_sid),
                 )
@@ -753,7 +750,24 @@ def cmd_watch():
 # ---------------------------------------------------------------------------
 
 
-def query_rows(query=None, show_all=False, closed_only=False, archived_only=False):
+def prune_closed(days):
+    """Delete closed rows older than `days` (and empty closed rows older than 1 day) from agents.db."""
+    if days is None or days <= 0:
+        return 0
+    now = time.time()
+    cutoff = now - days * 86400.0
+    empty_cutoff = now - 86400.0
+    with connect() as db:
+        cur = db.execute(
+            """DELETE FROM agents
+               WHERE closed_at IS NOT NULL
+                 AND (closed_at < ? OR (last_user_message IS NULL AND closed_at < ?))""",
+            (cutoff, empty_cutoff),
+        )
+        return cur.rowcount
+
+
+def query_rows(query=None, show_all=False, closed_only=False):
     where, args = [], []
 
     if query:
@@ -763,24 +777,13 @@ def query_rows(query=None, show_all=False, closed_only=False, archived_only=Fals
     if not show_all:
         where.append("last_user_message IS NOT NULL")
 
-    if archived_only:
-        where.append("archived_at IS NOT NULL")
-    elif not show_all:
-        where.append("archived_at IS NULL")
-
     if closed_only:
         where.append("closed_at IS NOT NULL")
 
     db = connect()
     db.row_factory = sqlite3.Row
     clause = f" WHERE {' AND '.join(where)}" if where else ""
-
-    if archived_only:
-        order = "archived_at DESC"
-    elif closed_only:
-        order = "COALESCE(closed_at, updated_at) DESC"
-    else:
-        order = "updated_at DESC"
+    order = "COALESCE(closed_at, updated_at) DESC" if closed_only else "updated_at DESC"
 
     return db.execute(f"SELECT * FROM agents{clause} ORDER BY {order}", args).fetchall()
 
@@ -914,18 +917,19 @@ def detached_picker_items():
     return items
 
 
-def picker_items(mode="resume"):
+def picker_items(mode="resume", max_age_days=None):
     items = []
     now = time.time()
+
+    if max_age_days is not None and max_age_days > 0:
+        prune_closed(max_age_days)
 
     if mode in ("resume", "detached"):
         items.extend(detached_picker_items())
     if mode == "detached":
         return items
 
-    archived = mode == "archived"
-
-    for r in query_rows(None, False, closed_only=not archived, archived_only=archived)[:200]:
+    for r in query_rows(None, False, closed_only=True)[:200]:
         label = display_label(r)
         tab_label = reopen_tab_label(r)
         prompt = _first_line(r)
@@ -940,7 +944,7 @@ def picker_items(mode="resume"):
             cwd_text = _short_cwd(r["cwd"])
             subtitle = f"{meta} · {cwd_text}" if cwd_text else meta
 
-        ts = r["archived_at"] if archived else (r["closed_at"] or r["updated_at"])
+        ts = r["closed_at"] or r["updated_at"]
         items.append({
             "id": r["agent_session_id"],
             "kind": "closed",
@@ -961,20 +965,13 @@ def picker_items(mode="resume"):
 
 
 def cmd_picker(args):
-    if args.archived:
-        mode = "archived"
-    elif args.detached:
-        mode = "detached"
-    elif args.closed:
-        mode = "closed"
-    else:
-        mode = "resume"
-    print(json.dumps(picker_items(mode=mode)))
+    mode = "detached" if args.detached else "resume"
+    print(json.dumps(picker_items(mode=mode, max_age_days=args.max_age_days)))
 
 
 def cmd_list(args):
     for r in query_rows(args.query, args.all):
-        state = "archived" if r["archived_at"] else ("closed" if r["closed_at"] else (r["status"] or "open"))
+        state = "closed" if r["closed_at"] else (r["status"] or "open")
         when = time.strftime("%Y-%m-%d %H:%M", time.localtime(r["updated_at"]))
         name = display_label(r) or " ".join(_first_line(r).split()[:5]) or os.path.basename(r["cwd"] or "") or r["agent_session_id"][:8]
         print(f'{when}  {state:8}  {name:32}  {r["agent_session_id"]}  {r["cwd"]}')
@@ -991,27 +988,6 @@ def _resolve_ids(db, tokens):
     return list(dict.fromkeys(ids))
 
 
-def cmd_archive(args):
-    now = time.time()
-    with connect() as db:
-        ids = args.ids if args.exact_ids else _resolve_ids(db, args.ids)
-        if not ids:
-            sys.exit(f"no match for {args.ids!r}")
-        placeholders = ",".join("?" for _ in ids)
-        db.execute(f"UPDATE agents SET archived_at = ? WHERE agent_session_id IN ({placeholders})", [now, *ids])
-    print(f"archived {len(ids)}")
-
-
-def cmd_unarchive(args):
-    with connect() as db:
-        ids = args.ids if args.exact_ids else _resolve_ids(db, args.ids)
-        if not ids:
-            sys.exit(f"no match for {args.ids!r}")
-        placeholders = ",".join("?" for _ in ids)
-        db.execute(f"UPDATE agents SET archived_at = NULL WHERE agent_session_id IN ({placeholders})", ids)
-    print(f"unarchived {len(ids)}")
-
-
 def cmd_delete(args):
     with connect() as db:
         ids = args.ids if args.exact_ids else _resolve_ids(db, args.ids)
@@ -1020,6 +996,11 @@ def cmd_delete(args):
         placeholders = ",".join("?" for _ in ids)
         db.execute(f"DELETE FROM agents WHERE agent_session_id IN ({placeholders})", ids)
     print(f"deleted {len(ids)}")
+
+
+def cmd_prune(args):
+    removed = prune_closed(args.days)
+    print(f"pruned {removed}")
 
 
 def cmd_resume(args):
@@ -1239,7 +1220,7 @@ def cmd_setup(args):
     print("\nSetup complete! Shortcuts (customizable in ~/.config/rex/init.lua):")
     print("  ⌥⌘R   Resume closed agent or reattach background pane")
     print("  ⌥⌘B   Send current pane to background (keeps running)")
-    print("  ⇧⌘P   Palette actions: Unarchive Sessions, Kill Background Panes")
+    print("  ⇧⌘P   Palette action: Kill Background Panes")
 
 
 def cmd_doctor():
@@ -1280,7 +1261,7 @@ def cmd_doctor():
         status("FAIL", f"rex config check failed: {(chk.stderr or chk.stdout).strip()}")
 
     act = rex_run("actions", check=False)
-    expected = ("resume_agent", "background_block", "unarchive_agents", "kill_background_panes")
+    expected = ("resume_agent", "background_block", "kill_background_panes")
     missing = [a for a in expected if a not in (act.stdout or "")]
     if not missing:
         status("OK", f"All {len(expected)} Rex actions registered")
@@ -1310,9 +1291,8 @@ def cmd_doctor():
         with connect() as db:
             total = db.execute("SELECT count(*) FROM agents").fetchone()[0]
             open_n = db.execute("SELECT count(*) FROM agents WHERE closed_at IS NULL AND last_user_message IS NOT NULL").fetchone()[0]
-            closed_n = db.execute("SELECT count(*) FROM agents WHERE closed_at IS NOT NULL AND archived_at IS NULL AND last_user_message IS NOT NULL").fetchone()[0]
-            arch_n = db.execute("SELECT count(*) FROM agents WHERE archived_at IS NOT NULL").fetchone()[0]
-        status("OK", f"Database {DB_PATH} ({total} rows: {open_n} open, {closed_n} closed, {arch_n} archived)")
+            closed_n = db.execute("SELECT count(*) FROM agents WHERE closed_at IS NOT NULL AND last_user_message IS NOT NULL").fetchone()[0]
+        status("OK", f"Database {DB_PATH} ({total} rows: {open_n} open, {closed_n} closed)")
     except Exception as err:
         status("FAIL", f"Database error: {err}")
 
@@ -1367,14 +1347,15 @@ def build_parser():
     p_list.add_argument("--all", action="store_true")
 
     p_pick = sub.add_parser("picker")
-    p_pick.add_argument("--closed", action="store_true")
     p_pick.add_argument("--detached", action="store_true")
-    p_pick.add_argument("--archived", action="store_true")
+    p_pick.add_argument("--max-age-days", type=float, default=None)
 
-    for name in ("archive", "unarchive", "delete"):
-        p = sub.add_parser(name)
-        p.add_argument("--ids", dest="exact_ids", action="store_true")
-        p.add_argument("ids", nargs="+")
+    p_del = sub.add_parser("delete")
+    p_del.add_argument("--ids", dest="exact_ids", action="store_true")
+    p_del.add_argument("ids", nargs="+")
+
+    p_prune = sub.add_parser("prune")
+    p_prune.add_argument("--days", type=float, default=30)
 
     p_res = sub.add_parser("resume")
     p_res.add_argument("query", nargs="?")
@@ -1414,12 +1395,10 @@ def main():
         cmd_list(args)
     elif args.cmd == "picker":
         cmd_picker(args)
-    elif args.cmd == "archive":
-        cmd_archive(args)
-    elif args.cmd == "unarchive":
-        cmd_unarchive(args)
     elif args.cmd == "delete":
         cmd_delete(args)
+    elif args.cmd == "prune":
+        cmd_prune(args)
     elif args.cmd == "resume":
         cmd_resume(args)
     elif args.cmd == "setup":
