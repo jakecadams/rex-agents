@@ -7,6 +7,7 @@
 --   require("rex_agents").setup({
 --     keys = {
 --       resume     = "alt+cmd+r",       -- set to false to disable
+--       archive    = "shift+alt+cmd+r",
 --       background = "alt+cmd+b",
 --     },
 --     recreate_session       = true,
@@ -21,8 +22,8 @@ local M = {}
 
 local DEFAULT_KEYS = {
   resume          = "alt+cmd+r",
+  archive         = "shift+alt+cmd+r",
   background      = "alt+cmd+b",
-  archive         = false,
   unarchive       = false,
   kill_background = false,
 }
@@ -384,7 +385,7 @@ function M.setup(opts)
     end,
   }
 
-  -- 3. Multi-select archive over closed sessions (palette-only by default; auto-deleted after archive_retention_days)
+  -- 3. Multi-select archive over closed sessions (auto-deleted after archive_retention_days)
   rex.action{
     name     = "archive_agents",
     title    = "Agents: Archive Closed Sessions…",

@@ -1265,7 +1265,8 @@ def cmd_setup(args):
     print("\nSetup complete! Shortcuts (customizable in ~/.config/rex/init.lua):")
     print("  ⌥⌘R   Resume closed agent or reattach background pane")
     print("  ⌥⌘B   Send current pane to background (keeps running)")
-    print("  ⇧⌘P   Palette actions: Archive Closed Sessions, Unarchive Sessions, Kill Background Panes")
+    print("  ⇧⌥⌘R  Archive closed sessions (multi-select)")
+    print("  ⇧⌘P   Palette actions: Unarchive Sessions, Kill Background Panes")
 
 
 def cmd_doctor():

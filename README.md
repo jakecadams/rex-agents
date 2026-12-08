@@ -4,7 +4,7 @@ Native session registry, quick-resume picker, and background pane manager for AI
 
 - **Resume closed agent sessions** (`Claude Code` and `Antigravity / agy`) via Rex's native `rex.ui.pick` palette — always reopening in the session's original Rex session (recreating it if deleted) and jumping straight there without Remote Control.
 - **Send any pane to the background** (`session.detach_block`) so it disappears from your sidebar while its process keeps running untouched, then **reattach live** into its own tab with zero restart and full scrollback intact.
-- **Clean lifecycle (`open → closed → archive → delete`):** Archive old closed sessions from the Command Palette (`⇧⌘P`, no intrusive shortcut); archived rows stay recoverable until `archive_retention_days` (default 30 days) auto-deletes them from SQLite, without touching Claude or Antigravity transcripts on disk.
+- **Clean lifecycle (`open → closed → archive → delete`):** Archive old closed sessions with `⇧⌥⌘R` (multi-select); archived rows stay recoverable via `Unarchive Sessions…` until `archive_retention_days` (default 30 days) auto-deletes them from SQLite, without touching Claude or Antigravity transcripts on disk.
 - **Zero dependencies:** pure Python 3 standard library + Rex Lua + SQLite.
 
 ## Requirements
@@ -44,7 +44,7 @@ cd rex-agents && git pull && rex config reload && rex-agents install-daemon
 | --- | --- | --- |
 | `⌥⌘R` | `Agents: Resume or Reattach…` | Unified native picker: live background panes at top (`bg` / `bg · working` / `bg · done`), closed agent sessions below. Reattaches live blocks or resumes closed sessions in their original Rex session. |
 | `⌥⌘B` | `Pane: Send to Background (Keep Running)` | Detaches the focused pane (and hides its tab if it was the only pane) while keeping its process running. |
-| `⇧⌘P` | `Agents: Archive Closed Sessions…` | Multi-select picker (`⌘Return`) to archive old closed sessions (no default shortcut). |
+| `⇧⌥⌘R` | `Agents: Archive Closed Sessions…` | Multi-select picker (`⌘Return`) to archive old closed sessions. |
 | `⇧⌘P` | `Agents: Unarchive Sessions…` | Multi-select picker to restore archived sessions before they expire. |
 | `⇧⌘P` | `Pane: Kill Background Panes…` | Multi-select picker to terminate detached background panes without reattaching them. |
 
@@ -57,8 +57,8 @@ require("rex_agents").setup({
   -- Remap any shortcut, or set to false to disable its binding:
   keys = {
     resume          = "alt+cmd+r",
+    archive         = "shift+alt+cmd+r",
     background      = "alt+cmd+b",
-    archive         = false,
     unarchive       = false,
     kill_background = false,
   },
